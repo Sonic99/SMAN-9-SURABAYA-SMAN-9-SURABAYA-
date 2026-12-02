@@ -32,6 +32,8 @@ export interface EmployeeRecord {
   homeLng: number;
   homeLocked: boolean;
   isSecured: boolean;
+  authUid?: string;
+  accountProvisioned?: boolean;
   createdAt?: unknown;
   updatedAt?: unknown;
 }

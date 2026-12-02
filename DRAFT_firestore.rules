@@ -24,6 +24,17 @@ service cloud.firestore {
       return request.auth != null && request.auth.token.email_verified == true;
     }
 
+    function isPasswordAccount() {
+      return request.auth != null
+        && request.auth.token.firebase.sign_in_provider == 'password';
+    }
+
+    // Password-provisioned users may only access resources once an Admin has created their users/{uid} profile
+    function isProvisionedUser() {
+      return isSignedIn()
+        || (isPasswordAccount() && exists(/databases/$(database)/documents/users/$(request.auth.uid)));
+    }
+
     function isOwner(uid) {
       return isSignedIn() && request.auth.uid == uid;
     }
@@ -72,7 +83,7 @@ service cloud.firestore {
       && data.keys().hasOnly([
         'id', 'nip', 'name', 'jabatan', 'golongan', 'email', 'workcode',
         'homeAddress', 'homeLat', 'homeLng', 'homeLocked', 'isSecured',
-        'createdAt', 'updatedAt'
+        'authUid', 'accountProvisioned', 'createdAt', 'updatedAt'
       ])
       && data.id is string && data.id == empId && isValidId(data.id)
       && data.nip is string && data.nip.size() >= 1 && data.nip.size() <= 40
@@ -86,6 +97,8 @@ service cloud.firestore {
       && data.homeLng is number && data.homeLng >= -180 && data.homeLng <= 180
       && data.homeLocked is bool
       && data.isSecured is bool
+      && (!('authUid' in data) || (data.authUid is string && data.authUid.size() <= 128))
+      && (!('accountProvisioned' in data) || data.accountProvisioned is bool)
       && data.createdAt is timestamp
       && data.updatedAt is timestamp;
     }
@@ -194,11 +207,10 @@ service cloud.firestore {
 
     // 1. User Profiles & Locked WFH Home Coordinates
     match /users/{uid} {
-      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
-      allow list: if isSignedIn() && (existing().uid == request.auth.uid || isBootstrappedAdmin());
+      allow get: if isValidId(uid) && (((isSignedIn() || isPasswordAccount()) && request.auth.uid == uid) || isAdmin());
+      allow list: if (isSignedIn() || isPasswordAccount()) && (existing().uid == request.auth.uid || isBootstrappedAdmin());
 
       allow create: if isValidId(uid)
-        && isSignedIn()
         && isValidUserProfile(incoming(), uid)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
@@ -209,7 +221,7 @@ service cloud.firestore {
         );
 
       allow update: if isValidId(uid)
-        && isSignedIn()
+        && isProvisionedUser()
         && isValidUserProfile(incoming(), uid)
         && incoming().uid == existing().uid
         && incoming().email == existing().email
@@ -219,13 +231,13 @@ service cloud.firestore {
           (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
             'name', 'nip', 'unit', 'workcode', 'role', 'homeAddress', 'homeLat', 'homeLng', 'homeLocked', 'updatedAt'
           ])) ||
-          (isOwner(uid)
+          (request.auth.uid == uid
             && incoming().role == existing().role
             && existing().homeLocked == false
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'name', 'nip', 'unit', 'workcode', 'homeAddress', 'homeLat', 'homeLng', 'homeLocked', 'updatedAt'
             ])) ||
-          (isOwner(uid)
+          (request.auth.uid == uid
             && incoming().role == existing().role
             && existing().homeLocked == true
             && incoming().homeLocked == true
@@ -240,10 +252,16 @@ service cloud.firestore {
       allow delete: if isValidId(uid) && isAdmin();
     }
 
-    // 2. Master Employee Directory (Upload, Save, Secure)
+    // 2. Master Employee Directory (Upload, Save, Secure, Provision Auth)
     match /employees/{empId} {
-      allow get: if isValidId(empId) && isSignedIn() && (isAdmin() || existing().email == request.auth.token.email);
-      allow list: if isSignedIn() && (isBootstrappedAdmin() || existing().email == request.auth.token.email);
+      allow get: if isValidId(empId) && (
+        isAdmin() ||
+        (isSignedIn() && existing().email == request.auth.token.email) ||
+        (isPasswordAccount() && existing().authUid == request.auth.uid)
+      );
+      allow list: if isBootstrappedAdmin() ||
+        (isSignedIn() && existing().email == request.auth.token.email) ||
+        (isPasswordAccount() && existing().authUid == request.auth.uid);
 
       allow create: if isValidId(empId)
         && isAdmin()
@@ -260,10 +278,13 @@ service cloud.firestore {
         && (
           // Action: Unlock or Lock security status
           incoming().diff(existing()).affectedKeys().hasOnly(['isSecured', 'updatedAt']) ||
+          // Action: Provision employee email & authUid
+          incoming().diff(existing()).affectedKeys().hasOnly(['email', 'authUid', 'accountProvisioned', 'updatedAt']) ||
           // Action: Edit employee details only when not locked, or when explicitly securing
           (existing().isSecured == false && incoming().diff(existing()).affectedKeys().hasOnly([
             'nip', 'name', 'jabatan', 'golongan', 'email', 'workcode',
-            'homeAddress', 'homeLat', 'homeLng', 'homeLocked', 'isSecured', 'updatedAt'
+            'homeAddress', 'homeLat', 'homeLng', 'homeLocked', 'isSecured',
+            'authUid', 'accountProvisioned', 'updatedAt'
           ]))
         );
 
@@ -273,7 +294,7 @@ service cloud.firestore {
 
     // 3. School Kop & Workcode Settings
     match /settings/{settingId} {
-      allow get: if isValidId(settingId) && isSignedIn();
+      allow get: if isValidId(settingId) && isProvisionedUser();
       allow list: if false;
 
       allow create: if isValidId(settingId)
@@ -299,16 +320,15 @@ service cloud.firestore {
 
     // 4. Attendance Repository (Daily, Monthly, Yearly)
     match /attendance/{recordId} {
-      allow get: if isValidId(recordId) && isSignedIn() && (existing().uid == request.auth.uid || isAdmin());
-      allow list: if isSignedIn() && (existing().uid == request.auth.uid || isBootstrappedAdmin());
+      allow get: if isValidId(recordId) && ((isProvisionedUser() && existing().uid == request.auth.uid) || isAdmin());
+      allow list: if ((isSignedIn() || isPasswordAccount()) && existing().uid == request.auth.uid) || isBootstrappedAdmin();
 
       allow create: if isValidId(recordId)
-        && isSignedIn()
         && isValidAttendance(incoming(), recordId)
         && incoming().createdAt == request.time
         && incoming().isWithinRadius == true
         && (
-          (incoming().uid == request.auth.uid && exists(/databases/$(database)/documents/users/$(request.auth.uid))) ||
+          (isProvisionedUser() && incoming().uid == request.auth.uid && exists(/databases/$(database)/documents/users/$(request.auth.uid))) ||
           isAdmin()
         );
 
@@ -325,11 +345,11 @@ service cloud.firestore {
 
     // 5. WFH Home Coordinate Unlock Requests
     match /unlockRequests/{requestId} {
-      allow get: if isValidId(requestId) && isSignedIn() && (existing().uid == request.auth.uid || isAdmin());
-      allow list: if isSignedIn() && (existing().uid == request.auth.uid || isBootstrappedAdmin());
+      allow get: if isValidId(requestId) && ((isProvisionedUser() && existing().uid == request.auth.uid) || isAdmin());
+      allow list: if ((isSignedIn() || isPasswordAccount()) && existing().uid == request.auth.uid) || isBootstrappedAdmin();
 
       allow create: if isValidId(requestId)
-        && isSignedIn()
+        && isProvisionedUser()
         && isValidUnlockRequest(incoming(), requestId)
         && incoming().uid == request.auth.uid
         && incoming().status == 'pending'
@@ -349,7 +369,7 @@ service cloud.firestore {
         && incoming().status in ['approved', 'rejected']
         && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedBy', 'updatedAt']);
 
-      allow delete: if isValidId(requestId) && (isAdmin() || (isSignedIn() && existing().uid == request.auth.uid && existing().status == 'pending'));
+      allow delete: if isValidId(requestId) && (isAdmin() || (isProvisionedUser() && existing().uid == request.auth.uid && existing().status == 'pending'));
     }
 
     // 6. Admin Registry

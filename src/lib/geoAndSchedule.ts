@@ -356,3 +356,96 @@ export function burnGeotagToPhoto(
   }
   return dataUrl;
 }
+
+export const DEFAULT_EMPLOYEE_EMAIL_DOMAIN = 'sman9sby.sch.id';
+
+const HONORIFIC_PREFIXES = new Set([
+  'drs',
+  'dra',
+  'dr',
+  'ir',
+  'prof',
+  'h',
+  'hj',
+  'spd',
+  'mpd',
+  'msi',
+  'ssi',
+  'kom',
+  'skom',
+  'mkom',
+  'se',
+  'mm',
+  'sh',
+  'mh',
+  'sag',
+  'mag',
+  'gr',
+]);
+
+export function generateEmployeeEmail(
+  name: string,
+  nip: string,
+  existingEmails?: Iterable<string>,
+  domain: string = DEFAULT_EMPLOYEE_EMAIL_DOMAIN
+): string {
+  const cleanDomain = domain
+    .trim()
+    .toLowerCase()
+    .replace(/^@+/, '')
+    .replace(/[^a-z0-9.-]/g, '') || DEFAULT_EMPLOYEE_EMAIL_DOMAIN;
+
+  const existingSet = new Set<string>();
+  if (existingEmails) {
+    for (const em of existingEmails) {
+      if (em) existingSet.add(em.trim().toLowerCase());
+    }
+  }
+
+  const rawWords = name
+    .toLowerCase()
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length > 0 && !HONORIFIC_PREFIXES.has(w));
+
+  const cleanNipDigits = nip.replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+  const nipSuffix = cleanNipDigits.slice(-4);
+
+  let baseLocal =
+    rawWords.length >= 2
+      ? `${rawWords[0]}.${rawWords[1]}`
+      : rawWords[0] || `pegawai.${nipSuffix || 'sman9'}`;
+
+  baseLocal = baseLocal.slice(0, 40).replace(/^\.+|\.+$/g, '');
+  if (!baseLocal) {
+    baseLocal = `pegawai.${cleanNipDigits || Date.now()}`;
+  }
+
+  let candidate = `${baseLocal}@${cleanDomain}`;
+  if (!existingSet.has(candidate)) {
+    return candidate;
+  }
+
+  if (nipSuffix) {
+    candidate = `${baseLocal}.${nipSuffix}@${cleanDomain}`;
+    if (!existingSet.has(candidate)) {
+      return candidate;
+    }
+  }
+
+  let counter = 2;
+  while (existingSet.has(`${baseLocal}.${counter}@${cleanDomain}`)) {
+    counter++;
+  }
+  return `${baseLocal}.${counter}@${cleanDomain}`;
+}
+
+export function generateEmployeePassword(): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789';
+  const buf = new Uint32Array(6);
+  crypto.getRandomValues(buf);
+  const suffix = Array.from(buf, (v) => chars[v % chars.length]).join('');
+  return `Sman9@${suffix}`;
+}
+

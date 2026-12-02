@@ -114,6 +114,15 @@
           "type": "boolean",
           "description": "Status pengamanan data pegawai agar tidak terhapus atau tertimpa"
         },
+        "authUid": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "UID akun Firebase Auth pegawai yang dibuat oleh Admin"
+        },
+        "accountProvisioned": {
+          "type": "boolean",
+          "description": "Menandakan akun email & password login pegawai sudah dibuat oleh Admin"
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
