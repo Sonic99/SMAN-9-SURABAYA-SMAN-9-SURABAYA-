@@ -1,0 +1,985 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  User,
+  onAuthStateChanged,
+  signInWithPopup,
+  signOut,
+} from 'firebase/auth';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+} from 'firebase/firestore';
+import {
+  Building2,
+  CheckCircle2,
+  Clock,
+  Home,
+  LogIn,
+  LogOut,
+  MapPin,
+  ShieldCheck,
+} from 'lucide-react';
+import {
+  auth,
+  clampStr,
+  db,
+  googleProvider,
+  handleFirestoreError,
+  OperationType,
+} from './lib/firebase';
+import {
+  calculateDistanceMeters,
+  evaluateAttendanceSchedule,
+  getExpectedDepartureLabel,
+  getWibTimeParts,
+  reverseGeocode,
+  SMAN9_SURABAYA,
+  WFH_RADIUS_METERS,
+} from './lib/geoAndSchedule';
+import {
+  AttendanceRecord,
+  AttendanceType,
+  GeoPositionState,
+  UnlockRequest,
+  UserProfile,
+  WorkMode,
+} from './types/attendance';
+import { GeofenceRadar } from './components/GeofenceRadar';
+import { CameraGeotagCapture } from './components/CameraGeotagCapture';
+import { RepositoryView } from './components/RepositoryView';
+import { WfhProfilePanel } from './components/WfhProfilePanel';
+
+type NavTab = 'presensi' | 'repositori' | 'profil';
+
+const ADMIN_EMAIL = 'smanixsurabaya@gmail.com';
+const EMBLEM_SRC = '/src/assets/images/sman9_school_emblem_1796174483104.jpg';
+
+function sortRecordsDesc(list: AttendanceRecord[]): AttendanceRecord[] {
+  return [...list].sort((a, b) => {
+    const keyA = `${a.dateKey}T${a.timeWib}`;
+    const keyB = `${b.dateKey}T${b.timeWib}`;
+    return keyB.localeCompare(keyA);
+  });
+}
+
+export default function App() {
+  const [authReady, setAuthReady] = useState(false);
+  const [authUser, setAuthUser] = useState<User | null>(null);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [profile, setProfile] = useState<UserProfile | null>(null);
+
+  const [activeNav, setActiveNav] = useState<NavTab>('presensi');
+  const [workMode, setWorkMode] = useState<WorkMode>('WFO');
+  const [attendanceType, setAttendanceType] = useState<AttendanceType>('datang');
+  const [notes, setNotes] = useState('');
+
+  // Live WIB Clock
+  const [nowDate, setNowDate] = useState(() => new Date());
+  useEffect(() => {
+    const interval = setInterval(() => setNowDate(new Date()), 1000);
+    return () => clearInterval(interval);
+  }, []);
+  const wibNow = useMemo(() => getWibTimeParts(nowDate), [nowDate]);
+  const schedulePreview = useMemo(
+    () => evaluateAttendanceSchedule(attendanceType, wibNow),
+    [attendanceType, wibNow]
+  );
+
+  // Geolocation State
+  const [geoState, setGeoState] = useState<GeoPositionState | null>(null);
+  const [geoError, setGeoError] = useState<string | null>(null);
+  const [isLocating, setIsLocating] = useState(false);
+
+  // Firestore Collections State
+  const [myRecords, setMyRecords] = useState<AttendanceRecord[]>([]);
+  const [allRecords, setAllRecords] = useState<AttendanceRecord[]>([]);
+  const [recordsLoading, setRecordsLoading] = useState(true);
+  const [repoScope, setRepoScope] = useState<'mine' | 'all'>('mine');
+  const [unlockRequests, setUnlockRequests] = useState<UnlockRequest[]>([]);
+  const [allUsers, setAllUsers] = useState<UserProfile[]>([]);
+
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [toastMsg, setToastMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(
+    null
+  );
+
+  const isAdmin =
+    Boolean(authUser?.email && authUser.email === ADMIN_EMAIL) ||
+    profile?.role === 'admin';
+
+  // Auto-select Datang or Pulang based on WIB hour on first load
+  useEffect(() => {
+    if (wibNow.hour >= 12) {
+      setAttendanceType('pulang');
+    } else {
+      setAttendanceType('datang');
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Auth listener & User Profile Bootstrap
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (user) => {
+      setAuthUser(user);
+      if (!user) {
+        setProfile(null);
+        setMyRecords([]);
+        setAllRecords([]);
+        setUnlockRequests([]);
+        setAllUsers([]);
+        setRecordsLoading(false);
+        setAuthReady(true);
+        return;
+      }
+
+      try {
+        const userRef = doc(db, 'users', user.uid);
+        const snap = await getDoc(userRef);
+        if (!snap.exists()) {
+          const initialRole = user.email === ADMIN_EMAIL ? 'admin' : 'staff';
+          const newProfile: UserProfile = {
+            uid: user.uid,
+            name: clampStr(user.displayName || 'Pegawai SMAN 9 Surabaya', 100),
+            email: clampStr(user.email || '', 160),
+            nip: '',
+            unit: initialRole === 'admin' ? 'Administrator Presensi' : 'Guru / Tenaga Kependidikan',
+            role: initialRole,
+            homeAddress: '',
+            homeLat: 0,
+            homeLng: 0,
+            homeLocked: false,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          };
+          await setDoc(userRef, newProfile);
+        }
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, `users/${user.uid}`);
+      } finally {
+        setAuthReady(true);
+      }
+    });
+    return () => unsub();
+  }, []);
+
+  // Live Profile Subscription
+  useEffect(() => {
+    if (!authReady || !authUser) return;
+    const path = `users/${authUser.uid}`;
+    const unsub = onSnapshot(
+      doc(db, 'users', authUser.uid),
+      (snap) => {
+        if (snap.exists()) {
+          setProfile(snap.data() as UserProfile);
+        }
+      },
+      (error) => handleFirestoreError(error, OperationType.GET, path)
+    );
+    return () => unsub();
+  }, [authReady, authUser]);
+
+  // Live My Attendance Subscription
+  useEffect(() => {
+    if (!authReady || !authUser) return;
+    setRecordsLoading(true);
+    const q = query(collection(db, 'attendance'), where('uid', '==', authUser.uid));
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        const items = snap.docs.map((d) => d.data() as AttendanceRecord);
+        setMyRecords(sortRecordsDesc(items));
+        setRecordsLoading(false);
+      },
+      (error) => handleFirestoreError(error, OperationType.LIST, 'attendance')
+    );
+    return () => unsub();
+  }, [authReady, authUser]);
+
+  // Live My Unlock Requests Subscription
+  useEffect(() => {
+    if (!authReady || !authUser) return;
+    const isRootAdmin = authUser.email === ADMIN_EMAIL;
+    const q = isRootAdmin
+      ? collection(db, 'unlockRequests')
+      : query(collection(db, 'unlockRequests'), where('uid', '==', authUser.uid));
+
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        setUnlockRequests(snap.docs.map((d) => d.data() as UnlockRequest));
+      },
+      (error) => handleFirestoreError(error, OperationType.LIST, 'unlockRequests')
+    );
+    return () => unsub();
+  }, [authReady, authUser]);
+
+  // Admin-only full repository & user directory subscriptions
+  useEffect(() => {
+    if (!authReady || !authUser || authUser.email !== ADMIN_EMAIL) return;
+
+    const unsubAllAtt = onSnapshot(
+      collection(db, 'attendance'),
+      (snap) => {
+        const items = snap.docs.map((d) => d.data() as AttendanceRecord);
+        setAllRecords(sortRecordsDesc(items));
+      },
+      (error) => handleFirestoreError(error, OperationType.LIST, 'attendance')
+    );
+
+    const unsubAllUsers = onSnapshot(
+      collection(db, 'users'),
+      (snap) => {
+        setAllUsers(snap.docs.map((d) => d.data() as UserProfile));
+      },
+      (error) => handleFirestoreError(error, OperationType.LIST, 'users')
+    );
+
+    return () => {
+      unsubAllAtt();
+      unsubAllUsers();
+    };
+  }, [authReady, authUser]);
+
+  // Geolocation fetcher
+  const refreshLocation = useCallback(() => {
+    if (!navigator.geolocation) {
+      setGeoError('Browser ini tidak mendukung Geolocation GPS.');
+      return;
+    }
+    setIsLocating(true);
+    setGeoError(null);
+    navigator.geolocation.getCurrentPosition(
+      async (pos) => {
+        const lat = pos.coords.latitude;
+        const lng = pos.coords.longitude;
+        const acc = pos.coords.accuracy;
+        const label = await reverseGeocode(lat, lng);
+        setGeoState({
+          latitude: lat,
+          longitude: lng,
+          accuracyMeters: acc,
+          timestamp: pos.timestamp,
+          locationLabel: label,
+        });
+        setIsLocating(false);
+      },
+      (err) => {
+        setIsLocating(false);
+        if (err.code === err.PERMISSION_DENIED) {
+          setGeoError(
+            'Akses lokasi GPS ditolak. Izinkan Geolocation di pengaturan browser untuk melanjutkan presensi.'
+          );
+        } else {
+          setGeoError(`Gagal memperoleh koordinat GPS: ${err.message}`);
+        }
+      },
+      { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }
+    );
+  }, []);
+
+  useEffect(() => {
+    if (authUser) {
+      refreshLocation();
+    }
+  }, [authUser, refreshLocation]);
+
+  // Geofence Distance Calculation
+  const isHomeConfigured = Boolean(
+    profile &&
+      profile.homeLocked &&
+      profile.homeAddress.trim().length > 0 &&
+      (profile.homeLat !== 0 || profile.homeLng !== 0)
+  );
+
+  const targetCoords = useMemo(() => {
+    if (workMode === 'WFO') {
+      return {
+        name: SMAN9_SURABAYA.name,
+        address: SMAN9_SURABAYA.address,
+        lat: SMAN9_SURABAYA.latitude,
+        lng: SMAN9_SURABAYA.longitude,
+        radius: SMAN9_SURABAYA.radiusMeters,
+      };
+    }
+    return {
+      name: 'Titik Alamat Rumah (WFH Terkunci)',
+      address: profile?.homeAddress || 'Alamat rumah belum dikunci',
+      lat: profile?.homeLat || 0,
+      lng: profile?.homeLng || 0,
+      radius: WFH_RADIUS_METERS,
+    };
+  }, [workMode, profile]);
+
+  const distanceMeters = useMemo(() => {
+    if (!geoState) return null;
+    if (workMode === 'WFH' && !isHomeConfigured) return null;
+    return calculateDistanceMeters(
+      geoState.latitude,
+      geoState.longitude,
+      targetCoords.lat,
+      targetCoords.lng
+    );
+  }, [geoState, workMode, isHomeConfigured, targetCoords]);
+
+  const isWithinRadius =
+    distanceMeters !== null && distanceMeters <= targetCoords.radius;
+
+  // Today's Records for Current User
+  const todayRecords = useMemo(
+    () => myRecords.filter((r) => r.dateKey === wibNow.dateKey),
+    [myRecords, wibNow.dateKey]
+  );
+  const todayDatang = todayRecords.find((r) => r.type === 'datang');
+  const todayPulang = todayRecords.find((r) => r.type === 'pulang');
+
+  // Handlers
+  const handleSignIn = async () => {
+    setAuthError(null);
+    try {
+      await signInWithPopup(auth, googleProvider);
+    } catch (err) {
+      setAuthError(
+        err instanceof Error ? err.message : 'Gagal masuk dengan akun Google.'
+      );
+    }
+  };
+
+  const handleSignOut = async () => {
+    await signOut(auth);
+  };
+
+  const handleSubmitAttendance = async (photoDataUrl: string) => {
+    if (!authUser || !profile || !geoState || distanceMeters === null) return;
+    if (!isWithinRadius) {
+      setToastMsg({
+        type: 'error',
+        text: `Presensi ditolak: lokasi Anda di luar radius ${targetCoords.radius} m.`,
+      });
+      return;
+    }
+
+    setIsSubmitting(true);
+    setToastMsg(null);
+    const currentWib = getWibTimeParts(new Date());
+    const evaluation = evaluateAttendanceSchedule(attendanceType, currentWib);
+    const recordId = `att_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+    const recordPayload: AttendanceRecord = {
+      id: recordId,
+      uid: authUser.uid,
+      userName: clampStr(profile.name, 100),
+      userNip: clampStr(profile.nip, 40),
+      userUnit: clampStr(profile.unit, 80),
+      dateKey: currentWib.dateKey,
+      monthKey: currentWib.monthKey,
+      yearKey: currentWib.yearKey,
+      dayOfWeek: currentWib.dayOfWeek,
+      type: attendanceType,
+      workMode,
+      timeWib: currentWib.timeWib,
+      status: evaluation.status,
+      lateMinutes: evaluation.lateMinutes,
+      earlyLeaveMinutes: evaluation.earlyLeaveMinutes,
+      latitude: geoState.latitude,
+      longitude: geoState.longitude,
+      accuracyMeters: Math.round(geoState.accuracyMeters),
+      distanceMeters,
+      isWithinRadius: true,
+      locationLabel: clampStr(
+        workMode === 'WFH' ? `Rumah Terkunci · ${profile.homeAddress}` : geoState.locationLabel,
+        260
+      ),
+      notes: clampStr(notes, 240),
+      photoDataUrl: photoDataUrl.slice(0, 450000),
+      createdAt: serverTimestamp(),
+    };
+
+    try {
+      await setDoc(doc(db, 'attendance', recordId), recordPayload);
+      setNotes('');
+      setToastMsg({
+        type: 'success',
+        text: `Presensi ${attendanceType === 'datang' ? 'Datang' : 'Pulang'} (${workMode}) berhasil dicatat pukul ${currentWib.timeWib} WIB (${evaluation.status}).`,
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, `attendance/${recordId}`);
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleSaveProfile = async (updates: {
+    name: string;
+    nip: string;
+    unit: string;
+    homeAddress: string;
+    homeLat: number;
+    homeLng: number;
+    lockNow: boolean;
+  }) => {
+    if (!authUser || !profile) return;
+    const userRef = doc(db, 'users', authUser.uid);
+
+    const payload: Record<string, unknown> = {
+      name: clampStr(updates.name, 100),
+      nip: clampStr(updates.nip, 40),
+      unit: clampStr(updates.unit, 80),
+      updatedAt: serverTimestamp(),
+    };
+
+    if (!profile.homeLocked || isAdmin) {
+      payload.homeAddress = clampStr(updates.homeAddress, 260);
+      payload.homeLat = updates.homeLat;
+      payload.homeLng = updates.homeLng;
+      payload.homeLocked = updates.lockNow ? true : profile.homeLocked;
+    }
+
+    try {
+      await updateDoc(userRef, payload);
+      setToastMsg({
+        type: 'success',
+        text: updates.lockNow
+          ? 'Koordinat rumah WFH berhasil disimpan dan dikunci.'
+          : 'Profil pegawai diperbarui.',
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `users/${authUser.uid}`);
+    }
+  };
+
+  const handleSubmitUnlockRequest = async (reason: string, requestedAddress: string) => {
+    if (!authUser || !profile) return;
+    const requestId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const payload: UnlockRequest = {
+      id: requestId,
+      uid: authUser.uid,
+      userName: clampStr(profile.name, 100),
+      userEmail: clampStr(profile.email, 160),
+      reason: clampStr(reason, 260),
+      requestedAddress: clampStr(requestedAddress, 260),
+      status: 'pending',
+      reviewedBy: '',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    try {
+      await setDoc(doc(db, 'unlockRequests', requestId), payload);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, `unlockRequests/${requestId}`);
+    }
+  };
+
+  const handleReviewUnlockRequest = async (
+    req: UnlockRequest,
+    decision: 'approved' | 'rejected'
+  ) => {
+    if (!authUser || !isAdmin) return;
+    try {
+      await updateDoc(doc(db, 'unlockRequests', req.id), {
+        status: decision,
+        reviewedBy: clampStr(authUser.email || 'Admin', 160),
+        updatedAt: serverTimestamp(),
+      });
+      if (decision === 'approved') {
+        await updateDoc(doc(db, 'users', req.uid), {
+          homeLocked: false,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      setToastMsg({
+        type: 'success',
+        text:
+          decision === 'approved'
+            ? `Permohonan ${req.userName} disetujui. Titik rumah dibuka kembali.`
+            : `Permohonan ${req.userName} ditolak.`,
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `unlockRequests/${req.id}`);
+    }
+  };
+
+  const handleAdminToggleHomeLock = async (targetUid: string, lock: boolean) => {
+    if (!isAdmin) return;
+    try {
+      await updateDoc(doc(db, 'users', targetUid), {
+        homeLocked: lock,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `users/${targetUid}`);
+    }
+  };
+
+  const handleDeleteRecord = async (recordId: string) => {
+    if (!isAdmin) return;
+    try {
+      await deleteDoc(doc(db, 'attendance', recordId));
+      setToastMsg({ type: 'success', text: 'Catatan presensi dihapus oleh Admin.' });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `attendance/${recordId}`);
+    }
+  };
+
+  if (!authReady) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
+        <div className="text-sm text-slate-600 font-medium">
+          Memuat sistem e-Presensi SMA Negeri 9 Surabaya...
+        </div>
+      </div>
+    );
+  }
+
+  // Unauthenticated Landing / Login Gate
+  if (!authUser || !profile) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex flex-col justify-between">
+        <header className="bg-white border-b border-slate-200">
+          <div className="max-w-6xl mx-auto px-6 py-4 flex items-center justify-between gap-8">
+            <div className="flex items-center gap-3 whitespace-nowrap shrink-0">
+              <img
+                src={EMBLEM_SRC}
+                alt="Logo SMA Negeri 9 Surabaya"
+                className="w-8 h-8 rounded object-contain"
+                referrerPolicy="no-referrer"
+              />
+              <span className="font-display text-lg font-bold tracking-tight text-slate-900">
+                e-Presensi SMAN 9 Surabaya
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleSignIn()}
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
+            >
+              <LogIn className="w-3.5 h-3.5" />
+              <span>Masuk Akun</span>
+            </button>
+          </div>
+        </header>
+
+        <main className="max-w-5xl mx-auto px-6 py-12 grid grid-cols-1 lg:grid-cols-12 gap-10 items-center">
+          <div className="lg:col-span-7 space-y-5">
+            <p className="text-xs font-medium text-blue-700">
+              Jl. Wijaya Kusuma No. 48 · Ketabang · Surabaya
+            </p>
+            <h1 className="font-display text-3xl sm:text-4xl font-bold tracking-tight text-slate-900 text-balance leading-tight">
+              Sistem Presensi Digital Berbasis Geotag Radius 200 m
+            </h1>
+            <p className="text-sm sm:text-base text-slate-600 leading-relaxed max-w-xl">
+              Presensi kehadiran guru dan tenaga kependidikan SMA Negeri 9 Surabaya dengan
+              verifikasi GPS presisi, swafoto berstempel geotag permanen, dukungan WFO dan WFH
+              titik rumah terkunci, serta repositori laporan harian, bulanan, dan tahunan.
+            </p>
+
+            <div className="pt-2 flex flex-wrap items-center gap-4">
+              <button
+                type="button"
+                onClick={() => void handleSignIn()}
+                className="inline-flex items-center gap-2.5 px-6 py-3 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors"
+              >
+                <LogIn className="w-4 h-4" />
+                <span>Masuk dengan Google</span>
+              </button>
+            </div>
+
+            {authError && (
+              <p className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3.5 py-2.5">
+                {authError}
+              </p>
+            )}
+          </div>
+
+          <div className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+            <h2 className="text-sm font-semibold text-slate-900">
+              Aturan Jam Kerja &amp; Geotag Resmi
+            </h2>
+            <div className="divide-y divide-slate-100 text-xs">
+              <div className="py-2.5 flex justify-between gap-4">
+                <span className="text-slate-600">Absen Datang</span>
+                <span className="font-mono tabular-nums font-semibold text-slate-900">
+                  07:00 WIB
+                </span>
+              </div>
+              <div className="py-2.5 flex justify-between gap-4">
+                <span className="text-slate-600">Pulang (Senin – Kamis)</span>
+                <span className="font-mono tabular-nums font-semibold text-slate-900">
+                  15:30 WIB
+                </span>
+              </div>
+              <div className="py-2.5 flex justify-between gap-4">
+                <span className="text-slate-600">Pulang (Hari Jumat)</span>
+                <span className="font-mono tabular-nums font-semibold text-slate-900">
+                  16:00 WIB
+                </span>
+              </div>
+              <div className="py-2.5 flex justify-between gap-4">
+                <span className="text-slate-600">Radius WFO SMAN 9</span>
+                <span className="font-mono tabular-nums font-semibold text-slate-900">
+                  Maks. 200 m
+                </span>
+              </div>
+              <div className="py-2.5 flex justify-between gap-4">
+                <span className="text-slate-600">Mode WFH</span>
+                <span className="font-semibold text-slate-900">Titik Rumah Terkunci</span>
+              </div>
+            </div>
+          </div>
+        </main>
+
+        <footer className="border-t border-slate-200 bg-white py-4 px-6 text-center text-xs text-slate-500">
+          SMA Negeri 9 Surabaya · Repositori Presensi Terpadu WIB
+        </footer>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-slate-50 flex flex-col">
+      {/* Top Bar Contract: Exactly 3 zones separated by gap-8 */}
+      <header className="bg-white border-b border-slate-200 sticky top-0 z-30">
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-8">
+          {/* Zone 1: Single-line Brand Wordmark */}
+          <button
+            type="button"
+            onClick={() => setActiveNav('presensi')}
+            className="flex items-center gap-2.5 text-left whitespace-nowrap shrink-0"
+          >
+            <img
+              src={EMBLEM_SRC}
+              alt="Logo SMAN 9 Surabaya"
+              className="w-7 h-7 rounded object-contain"
+              referrerPolicy="no-referrer"
+            />
+            <span className="font-display text-base sm:text-lg font-bold tracking-tight text-slate-900">
+              e-Presensi SMAN 9 Surabaya
+            </span>
+          </button>
+
+          {/* Zone 2: Concise single-line nav links */}
+          <nav className="hidden md:flex items-center gap-6 text-sm font-medium">
+            <button
+              type="button"
+              onClick={() => setActiveNav('presensi')}
+              className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                activeNav === 'presensi'
+                  ? 'border-blue-700 text-slate-900'
+                  : 'border-transparent text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Presensi
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveNav('repositori')}
+              className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                activeNav === 'repositori'
+                  ? 'border-blue-700 text-slate-900'
+                  : 'border-transparent text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Repositori
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveNav('profil')}
+              className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                activeNav === 'profil'
+                  ? 'border-blue-700 text-slate-900'
+                  : 'border-transparent text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Profil &amp; WFH
+            </button>
+          </nav>
+
+          {/* Zone 3: 1 Primary Action */}
+          <div className="flex items-center gap-3 shrink-0">
+            <button
+              type="button"
+              onClick={() => void handleSignOut()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span>Keluar</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Mobile Compact Nav */}
+      <div className="md:hidden bg-white border-b border-slate-200 px-4 py-2 flex items-center gap-2 overflow-x-auto">
+        {(['presensi', 'repositori', 'profil'] as NavTab[]).map((tab) => (
+          <button
+            key={tab}
+            type="button"
+            onClick={() => setActiveNav(tab)}
+            className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap shrink-0 ${
+              activeNav === tab
+                ? 'bg-slate-900 text-white'
+                : 'text-slate-600 bg-slate-100'
+            }`}
+          >
+            {tab === 'presensi'
+              ? 'Presensi'
+              : tab === 'repositori'
+              ? 'Repositori'
+              : 'Profil & WFH'}
+          </button>
+        ))}
+      </div>
+
+      <main className="max-w-6xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8 flex-1 space-y-6">
+        {/* Global Feedback Toast */}
+        {toastMsg && (
+          <div
+            className={`px-4 py-3 rounded-xl border text-xs flex items-center justify-between gap-4 ${
+              toastMsg.type === 'success'
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                : 'bg-red-50 border-red-200 text-red-900'
+            }`}
+          >
+            <span>{toastMsg.text}</span>
+            <button
+              type="button"
+              onClick={() => setToastMsg(null)}
+              className="font-semibold hover:underline shrink-0"
+            >
+              Tutup
+            </button>
+          </div>
+        )}
+
+        {/* VIEW 1: PRESENSI */}
+        {activeNav === 'presensi' && (
+          <div className="space-y-6">
+            {/* Hero Clock, User Identity & Mode Toolbar */}
+            <div className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-5">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-5">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                    <span className="font-medium text-slate-800">{profile.name}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{profile.unit || 'Pegawai SMAN 9 Surabaya'}</span>
+                    {isAdmin && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="inline-flex items-center gap-1 text-blue-700 font-medium">
+                          <ShieldCheck className="w-3.5 h-3.5" />
+                          Admin
+                        </span>
+                      </>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-baseline gap-3 mt-1.5">
+                    <span className="font-mono tabular-nums text-3xl sm:text-4xl font-bold tracking-tight text-slate-900">
+                      {wibNow.timeWib} WIB
+                    </span>
+                    <span className="text-sm text-slate-600">{wibNow.formattedDate}</span>
+                  </div>
+                  <p className="text-xs text-slate-500 mt-1">
+                    Jadwal Hari Ini: Datang{' '}
+                    <strong className="font-mono tabular-nums text-slate-800">07:00 WIB</strong>
+                    <span className="mx-1.5">·</span>
+                    Pulang{' '}
+                    <strong className="font-mono tabular-nums text-slate-800">
+                      {getExpectedDepartureLabel(wibNow.dayOfWeek)}
+                    </strong>
+                    {wibNow.isWeekend && ' (Akhir Pekan)'}
+                  </p>
+                </div>
+
+                {/* Interactive Mode & Type Selectors */}
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
+                  {/* WFO vs WFH */}
+                  <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+                    <button
+                      type="button"
+                      onClick={() => setWorkMode('WFO')}
+                      className={`inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                        workMode === 'WFO'
+                          ? 'bg-slate-900 text-white'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      <Building2 className="w-3.5 h-3.5" />
+                      <span>WFO Sekolah</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setWorkMode('WFH')}
+                      className={`inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                        workMode === 'WFH'
+                          ? 'bg-slate-900 text-white'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      <Home className="w-3.5 h-3.5" />
+                      <span>WFH Rumah</span>
+                    </button>
+                  </div>
+
+                  {/* Datang vs Pulang */}
+                  <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+                    <button
+                      type="button"
+                      onClick={() => setAttendanceType('datang')}
+                      className={`px-3.5 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                        attendanceType === 'datang'
+                          ? 'bg-blue-700 text-white'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      Absen Datang
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAttendanceType('pulang')}
+                      className={`px-3.5 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                        attendanceType === 'pulang'
+                          ? 'bg-blue-700 text-white'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      Absen Pulang
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {/* Today's Status Strip */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-4 border-t border-slate-100 text-xs">
+                <div className="flex items-center justify-between gap-2 p-3 rounded-lg bg-slate-50 border border-slate-200/70">
+                  <div>
+                    <p className="text-slate-500">Status Datang Hari Ini</p>
+                    <p className="font-semibold text-slate-900 mt-0.5 font-mono tabular-nums">
+                      {todayDatang
+                        ? `${todayDatang.timeWib} WIB · ${todayDatang.status}`
+                        : 'Belum Absen Datang'}
+                    </p>
+                  </div>
+                  {todayDatang ? (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+                  ) : (
+                    <Clock className="w-4 h-4 text-slate-400 shrink-0" />
+                  )}
+                </div>
+
+                <div className="flex items-center justify-between gap-2 p-3 rounded-lg bg-slate-50 border border-slate-200/70">
+                  <div>
+                    <p className="text-slate-500">Status Pulang Hari Ini</p>
+                    <p className="font-semibold text-slate-900 mt-0.5 font-mono tabular-nums">
+                      {todayPulang
+                        ? `${todayPulang.timeWib} WIB · ${todayPulang.status}`
+                        : 'Belum Absen Pulang'}
+                    </p>
+                  </div>
+                  {todayPulang ? (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+                  ) : (
+                    <Clock className="w-4 h-4 text-slate-400 shrink-0" />
+                  )}
+                </div>
+
+                <div className="flex items-center justify-between gap-2 p-3 rounded-lg bg-slate-50 border border-slate-200/70">
+                  <div>
+                    <p className="text-slate-500">Estimasi Status Saat Ini</p>
+                    <p
+                      className={`font-semibold mt-0.5 ${
+                        schedulePreview.status === 'Tepat Waktu' ||
+                        schedulePreview.status === 'Sesuai Jadwal'
+                          ? 'text-emerald-700'
+                          : 'text-amber-700'
+                      }`}
+                    >
+                      {schedulePreview.status} ({schedulePreview.targetTimeLabel})
+                    </p>
+                  </div>
+                  <MapPin className="w-4 h-4 text-slate-400 shrink-0" />
+                </div>
+              </div>
+            </div>
+
+            {/* Main 2-Column Capture Workspace */}
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+              <div className="lg:col-span-6 flex flex-col">
+                <GeofenceRadar
+                  workMode={workMode}
+                  targetName={targetCoords.name}
+                  targetAddress={targetCoords.address}
+                  targetLat={targetCoords.lat}
+                  targetLng={targetCoords.lng}
+                  radiusMeters={targetCoords.radius}
+                  isHomeLocked={profile.homeLocked}
+                  isHomeConfigured={isHomeConfigured}
+                  geoState={geoState}
+                  geoError={geoError}
+                  isLocating={isLocating}
+                  distanceMeters={distanceMeters}
+                  isWithinRadius={isWithinRadius}
+                  onRefreshLocation={refreshLocation}
+                />
+              </div>
+
+              <div className="lg:col-span-6 flex flex-col">
+                <CameraGeotagCapture
+                  profile={profile}
+                  attendanceType={attendanceType}
+                  workMode={workMode}
+                  geoState={geoState}
+                  distanceMeters={distanceMeters}
+                  isWithinRadius={isWithinRadius}
+                  isHomeConfigured={isHomeConfigured}
+                  notes={notes}
+                  onNotesChange={setNotes}
+                  isSubmitting={isSubmitting}
+                  onSubmitAttendance={handleSubmitAttendance}
+                />
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* VIEW 2: REPOSITORI (HARIAN, BULANAN, TAHUNAN) */}
+        {activeNav === 'repositori' && (
+          <RepositoryView
+            profile={profile}
+            isAdmin={isAdmin}
+            records={myRecords}
+            allRecords={allRecords}
+            loading={recordsLoading}
+            scope={repoScope}
+            onScopeChange={setRepoScope}
+            onDeleteRecord={isAdmin ? handleDeleteRecord : undefined}
+          />
+        )}
+
+        {/* VIEW 3: PROFIL & PENGUNCIAN WFH */}
+        {activeNav === 'profil' && (
+          <WfhProfilePanel
+            profile={profile}
+            isAdmin={isAdmin}
+            unlockRequests={unlockRequests}
+            allUsers={allUsers}
+            onSaveProfile={handleSaveProfile}
+            onSubmitUnlockRequest={handleSubmitUnlockRequest}
+            onReviewUnlockRequest={handleReviewUnlockRequest}
+            onAdminToggleHomeLock={handleAdminToggleHomeLock}
+          />
+        )}
+      </main>
+
+      <footer className="border-t border-slate-200 bg-white py-4 px-6 text-center text-xs text-slate-500">
+        e-Presensi SMA Negeri 9 Surabaya · Jl. Wijaya Kusuma No. 48 Surabaya · Zona Waktu WIB
+      </footer>
+    </div>
+  );
+}

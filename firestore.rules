@@ -1,0 +1,248 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net: Default-deny all paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isBootstrappedAdmin() {
+      return isSignedIn() && request.auth.token.email == 'smanixsurabaya@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    // --- Entity Validation Blueprints ---
+    function isValidUserProfile(data, uid) {
+      return data.keys().hasAll([
+        'uid', 'name', 'email', 'nip', 'unit', 'role',
+        'homeAddress', 'homeLat', 'homeLng', 'homeLocked',
+        'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'uid', 'name', 'email', 'nip', 'unit', 'role',
+        'homeAddress', 'homeLat', 'homeLng', 'homeLocked',
+        'createdAt', 'updatedAt'
+      ])
+      && data.uid is string && data.uid == uid && isValidId(data.uid)
+      && data.name is string && data.name.size() >= 2 && data.name.size() <= 100
+      && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+      && data.nip is string && data.nip.size() <= 40
+      && data.unit is string && data.unit.size() <= 80
+      && data.role in ['staff', 'admin']
+      && data.homeAddress is string && data.homeAddress.size() <= 260
+      && data.homeLat is number && data.homeLat >= -90 && data.homeLat <= 90
+      && data.homeLng is number && data.homeLng >= -180 && data.homeLng <= 180
+      && data.homeLocked is bool
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidAttendance(data, recordId) {
+      return data.keys().hasAll([
+        'id', 'uid', 'userName', 'userNip', 'userUnit',
+        'dateKey', 'monthKey', 'yearKey', 'dayOfWeek',
+        'type', 'workMode', 'timeWib', 'status',
+        'lateMinutes', 'earlyLeaveMinutes',
+        'latitude', 'longitude', 'accuracyMeters', 'distanceMeters',
+        'isWithinRadius', 'locationLabel', 'notes', 'photoDataUrl', 'createdAt'
+      ])
+      && data.keys().hasOnly([
+        'id', 'uid', 'userName', 'userNip', 'userUnit',
+        'dateKey', 'monthKey', 'yearKey', 'dayOfWeek',
+        'type', 'workMode', 'timeWib', 'status',
+        'lateMinutes', 'earlyLeaveMinutes',
+        'latitude', 'longitude', 'accuracyMeters', 'distanceMeters',
+        'isWithinRadius', 'locationLabel', 'notes', 'photoDataUrl', 'createdAt'
+      ])
+      && data.id is string && data.id == recordId && isValidId(data.id)
+      && data.uid is string && isValidId(data.uid)
+      && data.userName is string && data.userName.size() >= 2 && data.userName.size() <= 100
+      && data.userNip is string && data.userNip.size() <= 40
+      && data.userUnit is string && data.userUnit.size() <= 80
+      && data.dateKey is string && data.dateKey.size() == 10 && data.dateKey.matches('^\\d{4}-\\d{2}-\\d{2}$')
+      && data.monthKey is string && data.monthKey.size() == 7 && data.monthKey.matches('^\\d{4}-\\d{2}$')
+      && data.yearKey is string && data.yearKey.size() == 4 && data.yearKey.matches('^\\d{4}$')
+      && data.dayOfWeek is int && data.dayOfWeek >= 0 && data.dayOfWeek <= 6
+      && data.type in ['datang', 'pulang']
+      && data.workMode in ['WFO', 'WFH']
+      && data.timeWib is string && data.timeWib.size() == 8 && data.timeWib.matches('^\\d{2}:\\d{2}:\\d{2}$')
+      && data.status in ['Tepat Waktu', 'Terlambat', 'Sesuai Jadwal', 'Pulang Awal']
+      && data.lateMinutes is number && data.lateMinutes >= 0 && data.lateMinutes <= 1440
+      && data.earlyLeaveMinutes is number && data.earlyLeaveMinutes >= 0 && data.earlyLeaveMinutes <= 1440
+      && data.latitude is number && data.latitude >= -90 && data.latitude <= 90
+      && data.longitude is number && data.longitude >= -180 && data.longitude <= 180
+      && data.accuracyMeters is number && data.accuracyMeters >= 0 && data.accuracyMeters <= 50000
+      && data.distanceMeters is number && data.distanceMeters >= 0 && data.distanceMeters <= 20000000
+      && data.isWithinRadius is bool
+      && data.locationLabel is string && data.locationLabel.size() <= 260
+      && data.notes is string && data.notes.size() <= 240
+      && data.photoDataUrl is string && data.photoDataUrl.size() >= 30 && data.photoDataUrl.size() <= 450000
+      && data.createdAt is timestamp;
+    }
+
+    function isValidUnlockRequest(data, requestId) {
+      return data.keys().hasAll([
+        'id', 'uid', 'userName', 'userEmail', 'reason',
+        'requestedAddress', 'status', 'reviewedBy', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'id', 'uid', 'userName', 'userEmail', 'reason',
+        'requestedAddress', 'status', 'reviewedBy', 'createdAt', 'updatedAt'
+      ])
+      && data.id is string && data.id == requestId && isValidId(data.id)
+      && data.uid is string && isValidId(data.uid)
+      && data.userName is string && data.userName.size() >= 2 && data.userName.size() <= 100
+      && data.userEmail is string && data.userEmail.size() >= 3 && data.userEmail.size() <= 160
+      && data.reason is string && data.reason.size() >= 5 && data.reason.size() <= 260
+      && data.requestedAddress is string && data.requestedAddress.size() <= 260
+      && data.status in ['pending', 'approved', 'rejected']
+      && data.reviewedBy is string && data.reviewedBy.size() <= 160
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminEntry(data, uid) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt'])
+      && data.keys().hasOnly(['uid', 'email', 'createdAt'])
+      && data.uid is string && data.uid == uid && isValidId(data.uid)
+      && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+      && data.createdAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+
+    // 1. User Profiles & Locked WFH Home Coordinates
+    match /users/{uid} {
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if isSignedIn() && (existing().uid == request.auth.uid || isBootstrappedAdmin());
+
+      allow create: if isValidId(uid)
+        && isSignedIn()
+        && isValidUserProfile(incoming(), uid)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          (isOwner(uid) && incoming().role == 'staff' && incoming().email == request.auth.token.email) ||
+          (isBootstrappedAdmin() && isOwner(uid) && incoming().role == 'admin')
+        );
+
+      allow update: if isValidId(uid)
+        && isSignedIn()
+        && isValidUserProfile(incoming(), uid)
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'nip', 'unit', 'role', 'homeAddress', 'homeLat', 'homeLng', 'homeLocked', 'updatedAt'
+          ])) ||
+          (isOwner(uid)
+            && incoming().role == existing().role
+            && existing().homeLocked == false
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'nip', 'unit', 'homeAddress', 'homeLat', 'homeLng', 'homeLocked', 'updatedAt'
+            ])) ||
+          (isOwner(uid)
+            && incoming().role == existing().role
+            && existing().homeLocked == true
+            && incoming().homeLocked == true
+            && incoming().homeLat == existing().homeLat
+            && incoming().homeLng == existing().homeLng
+            && incoming().homeAddress == existing().homeAddress
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'nip', 'unit', 'updatedAt'
+            ]))
+        );
+
+      allow delete: if isValidId(uid) && isAdmin();
+    }
+
+    // 2. Attendance Repository (Daily, Monthly, Yearly)
+    match /attendance/{recordId} {
+      allow get: if isValidId(recordId) && isSignedIn() && (existing().uid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().uid == request.auth.uid || isBootstrappedAdmin());
+
+      allow create: if isValidId(recordId)
+        && isSignedIn()
+        && isValidAttendance(incoming(), recordId)
+        && incoming().uid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().isWithinRadius == true
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+
+      allow update: if isValidId(recordId)
+        && isAdmin()
+        && isValidAttendance(incoming(), recordId)
+        && incoming().uid == existing().uid
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'notes', 'lateMinutes', 'earlyLeaveMinutes']);
+
+      allow delete: if isValidId(recordId) && isAdmin();
+    }
+
+    // 3. WFH Home Coordinate Unlock Requests
+    match /unlockRequests/{requestId} {
+      allow get: if isValidId(requestId) && isSignedIn() && (existing().uid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().uid == request.auth.uid || isBootstrappedAdmin());
+
+      allow create: if isValidId(requestId)
+        && isSignedIn()
+        && isValidUnlockRequest(incoming(), requestId)
+        && incoming().uid == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().reviewedBy == ''
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+
+      allow update: if isValidId(requestId)
+        && isAdmin()
+        && existing().status == 'pending'
+        && isValidUnlockRequest(incoming(), requestId)
+        && incoming().uid == existing().uid
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().status in ['approved', 'rejected']
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedBy', 'updatedAt']);
+
+      allow delete: if isValidId(requestId) && (isAdmin() || (isSignedIn() && existing().uid == request.auth.uid && existing().status == 'pending'));
+    }
+
+    // 4. Admin Registry
+    match /admins/{uid} {
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if isBootstrappedAdmin();
+      allow create: if isValidId(uid) && isAdmin() && isValidAdminEntry(incoming(), uid) && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(uid) && isBootstrappedAdmin();
+    }
+  }
+}

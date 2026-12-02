@@ -1,0 +1,277 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Profil pegawai atau guru SMA Negeri 9 Surabaya beserta koordinat rumah terkunci untuk absensi WFH.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 128,
+          "description": "Firebase Auth UID pemilik profil"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100,
+          "description": "Nama lengkap pegawai atau guru"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160,
+          "description": "Alamat email resmi"
+        },
+        "nip": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "NIP / NUPTK / ID Pegawai"
+        },
+        "unit": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Jabatan atau mata pelajaran / unit kerja"
+        },
+        "role": {
+          "type": "string",
+          "enum": ["staff", "admin"],
+          "description": "Peran pengguna di sistem"
+        },
+        "homeAddress": {
+          "type": "string",
+          "maxLength": 260,
+          "description": "Alamat rumah lengkap untuk presensi WFH"
+        },
+        "homeLat": {
+          "type": "number",
+          "description": "Latitude titik geotag alamat rumah"
+        },
+        "homeLng": {
+          "type": "number",
+          "description": "Longitude titik geotag alamat rumah"
+        },
+        "homeLocked": {
+          "type": "boolean",
+          "description": "Status penguncian titik koordinat rumah WFH"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Waktu pembuatan profil (server timestamp)"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Waktu pembaruan profil terakhir (server timestamp)"
+        }
+      },
+      "required": ["uid", "name", "email", "nip", "unit", "role", "homeAddress", "homeLat", "homeLng", "homeLocked", "createdAt", "updatedAt"]
+    },
+    "AttendanceRecord": {
+      "title": "AttendanceRecord",
+      "description": "Catatan presensi datang atau pulang pegawai dengan foto ber-geotag dan data pengelompokan harian, bulanan, tahunan.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 128
+        },
+        "uid": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 128
+        },
+        "userName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "userNip": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "userUnit": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "dateKey": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "maxLength": 10,
+          "description": "Kunci tanggal WIB YYYY-MM-DD"
+        },
+        "monthKey": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}$",
+          "maxLength": 7,
+          "description": "Kunci bulan YYYY-MM"
+        },
+        "yearKey": {
+          "type": "string",
+          "pattern": "^\\d{4}$",
+          "maxLength": 4,
+          "description": "Kunci tahun YYYY"
+        },
+        "dayOfWeek": {
+          "type": "number",
+          "description": "Indeks hari 0=Minggu s.d. 6=Sabtu"
+        },
+        "type": {
+          "type": "string",
+          "enum": ["datang", "pulang"]
+        },
+        "workMode": {
+          "type": "string",
+          "enum": ["WFO", "WFH"]
+        },
+        "timeWib": {
+          "type": "string",
+          "pattern": "^\\d{2}:\\d{2}:\\d{2}$",
+          "maxLength": 8
+        },
+        "status": {
+          "type": "string",
+          "enum": ["Tepat Waktu", "Terlambat", "Sesuai Jadwal", "Pulang Awal"]
+        },
+        "lateMinutes": {
+          "type": "number"
+        },
+        "earlyLeaveMinutes": {
+          "type": "number"
+        },
+        "latitude": {
+          "type": "number"
+        },
+        "longitude": {
+          "type": "number"
+        },
+        "accuracyMeters": {
+          "type": "number"
+        },
+        "distanceMeters": {
+          "type": "number"
+        },
+        "isWithinRadius": {
+          "type": "boolean"
+        },
+        "locationLabel": {
+          "type": "string",
+          "maxLength": 260
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "photoDataUrl": {
+          "type": "string",
+          "maxLength": 450000,
+          "description": "Foto JPEG dengan tempelan geotag permanen"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id", "uid", "userName", "userNip", "userUnit",
+        "dateKey", "monthKey", "yearKey", "dayOfWeek",
+        "type", "workMode", "timeWib", "status",
+        "lateMinutes", "earlyLeaveMinutes",
+        "latitude", "longitude", "accuracyMeters", "distanceMeters",
+        "isWithinRadius", "locationLabel", "notes", "photoDataUrl", "createdAt"
+      ]
+    },
+    "UnlockRequest": {
+      "title": "UnlockRequest",
+      "description": "Pengajuan buka kunci atau perubahan titik geotag alamat rumah WFH.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 128
+        },
+        "uid": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 128
+        },
+        "userName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "userEmail": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 260
+        },
+        "requestedAddress": {
+          "type": "string",
+          "maxLength": 260
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "approved", "rejected"]
+        },
+        "reviewedBy": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "uid", "userName", "userEmail", "reason", "requestedAddress", "status", "reviewedBy", "createdAt", "updatedAt"]
+    },
+    "AdminEntry": {
+      "title": "AdminEntry",
+      "description": "Daftar pengguna admin pengelola presensi SMA Negeri 9 Surabaya.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 128
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Profil pegawai dan konfigurasi titik geotag rumah WFH terkunci."
+    },
+    "/attendance/{recordId}": {
+      "schema": { "$ref": "#/entities/AttendanceRecord" },
+      "description": "Repositori catatan presensi harian, bulanan, dan tahunan beserta foto geotag."
+    },
+    "/unlockRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/UnlockRequest" },
+      "description": "Antrean pengajuan buka kunci titik alamat rumah WFH."
+    },
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminEntry" },
+      "description": "Koleksi kontrol peran admin."
+    }
+  }
+}

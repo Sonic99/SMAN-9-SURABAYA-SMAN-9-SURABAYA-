@@ -1,0 +1,6 @@
+{
+  "name": "e-Presensi SMAN 9 Surabaya",
+  "description": "Sistem presensi digital guru dan tenaga kependidikan SMA Negeri 9 Surabaya dengan validasi geotag radius 200 m, foto berstempel geotag, mode WFO dan WFH titik rumah terkunci, serta repositori harian, bulanan, dan tahunan.",
+  "requestFramePermissions": ["camera", "geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
