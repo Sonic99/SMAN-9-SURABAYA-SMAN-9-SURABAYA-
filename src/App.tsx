@@ -16,11 +16,15 @@ import {
   setDoc,
   updateDoc,
   where,
+  writeBatch,
 } from 'firebase/firestore';
 import {
   Building2,
   CheckCircle2,
   Clock,
+  Copy,
+  ExternalLink,
+  Globe,
   Home,
   LogIn,
   LogOut,
@@ -37,6 +41,10 @@ import {
 } from './lib/firebase';
 import {
   calculateDistanceMeters,
+  DEFAULT_EMBLEM_PATH,
+  DEFAULT_PUBLIC_WEB_URL,
+  DEFAULT_SCHOOL_CONFIG,
+  DEFAULT_WORKCODE,
   evaluateAttendanceSchedule,
   getExpectedDepartureLabel,
   getWibTimeParts,
@@ -47,7 +55,10 @@ import {
 import {
   AttendanceRecord,
   AttendanceType,
+  BackupSnapshot,
+  EmployeeRecord,
   GeoPositionState,
+  SchoolConfig,
   UnlockRequest,
   UserProfile,
   WorkMode,
@@ -56,11 +67,12 @@ import { GeofenceRadar } from './components/GeofenceRadar';
 import { CameraGeotagCapture } from './components/CameraGeotagCapture';
 import { RepositoryView } from './components/RepositoryView';
 import { WfhProfilePanel } from './components/WfhProfilePanel';
+import { EmployeeDbPanel } from './components/EmployeeDbPanel';
+import { KopAndBackupPanel } from './components/KopAndBackupPanel';
 
-type NavTab = 'presensi' | 'repositori' | 'profil';
+type NavTab = 'presensi' | 'repositori' | 'pegawai' | 'kop_backup' | 'profil';
 
 const ADMIN_EMAIL = 'smanixsurabaya@gmail.com';
-const EMBLEM_SRC = '/src/assets/images/sman9_school_emblem_1796174483104.jpg';
 
 function sortRecordsDesc(list: AttendanceRecord[]): AttendanceRecord[] {
   return [...list].sort((a, b) => {
@@ -80,6 +92,11 @@ export default function App() {
   const [workMode, setWorkMode] = useState<WorkMode>('WFO');
   const [attendanceType, setAttendanceType] = useState<AttendanceType>('datang');
   const [notes, setNotes] = useState('');
+
+  // School Config (Kop & Workcode)
+  const [schoolConfig, setSchoolConfig] = useState<Omit<SchoolConfig, 'updatedAt'>>(
+    DEFAULT_SCHOOL_CONFIG
+  );
 
   // Live WIB Clock
   const [nowDate, setNowDate] = useState(() => new Date());
@@ -105,8 +122,10 @@ export default function App() {
   const [repoScope, setRepoScope] = useState<'mine' | 'all'>('mine');
   const [unlockRequests, setUnlockRequests] = useState<UnlockRequest[]>([]);
   const [allUsers, setAllUsers] = useState<UserProfile[]>([]);
+  const [employees, setEmployees] = useState<EmployeeRecord[]>([]);
 
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [copiedPublicUrl, setCopiedPublicUrl] = useState(false);
   const [toastMsg, setToastMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(
     null
   );
@@ -115,7 +134,45 @@ export default function App() {
     Boolean(authUser?.email && authUser.email === ADMIN_EMAIL) ||
     profile?.role === 'admin';
 
-  // Auto-select Datang or Pulang based on WIB hour on first load
+  const activeWorkcode =
+    profile?.workcode || schoolConfig.workcode || DEFAULT_WORKCODE;
+
+  const publicWebUrl = useMemo(() => {
+    const configured = (schoolConfig.webUrl || '').trim();
+    if (configured) return configured;
+    if (typeof window !== 'undefined' && !window.location.hostname.includes('localhost')) {
+      return `${window.location.origin}${window.location.pathname === '/' ? '' : window.location.pathname}`;
+    }
+    return DEFAULT_PUBLIC_WEB_URL;
+  }, [schoolConfig.webUrl]);
+
+  // Dynamic Canonical & OpenGraph URL sync for global search indexing
+  useEffect(() => {
+    const normalized = publicWebUrl.endsWith('/') ? publicWebUrl : `${publicWebUrl}/`;
+    const canonicalEl = document.querySelector<HTMLLinkElement>('link[rel="canonical"]');
+    if (canonicalEl) {
+      canonicalEl.href = normalized;
+    }
+    const ogUrlEl = document.querySelector<HTMLMetaElement>('meta[property="og:url"]');
+    if (ogUrlEl) {
+      ogUrlEl.content = normalized;
+    }
+  }, [publicWebUrl]);
+
+  const handleCopyPublicUrl = useCallback(async () => {
+    try {
+      await navigator.clipboard.writeText(publicWebUrl);
+      setCopiedPublicUrl(true);
+      setTimeout(() => setCopiedPublicUrl(false), 2500);
+    } catch {
+      setToastMsg({
+        type: 'success',
+        text: `Alamat web publik: ${publicWebUrl}`,
+      });
+    }
+  }, [publicWebUrl]);
+
+  // Auto-select Datang or Pulang based on WIB hour
   useEffect(() => {
     if (wibNow.hour >= 12) {
       setAttendanceType('pulang');
@@ -135,6 +192,7 @@ export default function App() {
         setAllRecords([]);
         setUnlockRequests([]);
         setAllUsers([]);
+        setEmployees([]);
         setRecordsLoading(false);
         setAuthReady(true);
         return;
@@ -151,6 +209,7 @@ export default function App() {
             email: clampStr(user.email || '', 160),
             nip: '',
             unit: initialRole === 'admin' ? 'Administrator Presensi' : 'Guru / Tenaga Kependidikan',
+            workcode: DEFAULT_WORKCODE,
             role: initialRole,
             homeAddress: '',
             homeLat: 0,
@@ -169,6 +228,36 @@ export default function App() {
     });
     return () => unsub();
   }, []);
+
+  // Live School Config (Kop & Workcode) Subscription
+  useEffect(() => {
+    if (!authReady || !authUser) return;
+    const unsub = onSnapshot(
+      doc(db, 'settings', 'schoolConfig'),
+      (snap) => {
+        if (snap.exists()) {
+          const data = snap.data() as SchoolConfig;
+          setSchoolConfig({
+            id: data.id || 'schoolConfig',
+            headerLine1: data.headerLine1 || DEFAULT_SCHOOL_CONFIG.headerLine1,
+            headerLine2: data.headerLine2 || DEFAULT_SCHOOL_CONFIG.headerLine2,
+            schoolName: data.schoolName || DEFAULT_SCHOOL_CONFIG.schoolName,
+            schoolAddress: data.schoolAddress || DEFAULT_SCHOOL_CONFIG.schoolAddress,
+            schoolContact: data.schoolContact || DEFAULT_SCHOOL_CONFIG.schoolContact,
+            npsn: data.npsn || DEFAULT_SCHOOL_CONFIG.npsn,
+            webUrl: data.webUrl || DEFAULT_PUBLIC_WEB_URL,
+            workcode: data.workcode || DEFAULT_WORKCODE,
+            kepalaSekolah: data.kepalaSekolah || DEFAULT_SCHOOL_CONFIG.kepalaSekolah,
+            kepalaSekolahNip: data.kepalaSekolahNip || '-',
+            logoDataUrl: data.logoDataUrl || '',
+            updatedBy: data.updatedBy || 'admin',
+          });
+        }
+      },
+      (error) => handleFirestoreError(error, OperationType.GET, 'settings/schoolConfig')
+    );
+    return () => unsub();
+  }, [authReady, authUser]);
 
   // Live Profile Subscription
   useEffect(() => {
@@ -203,7 +292,7 @@ export default function App() {
     return () => unsub();
   }, [authReady, authUser]);
 
-  // Live My Unlock Requests Subscription
+  // Live Unlock Requests Subscription
   useEffect(() => {
     if (!authReady || !authUser) return;
     const isRootAdmin = authUser.email === ADMIN_EMAIL;
@@ -221,7 +310,27 @@ export default function App() {
     return () => unsub();
   }, [authReady, authUser]);
 
-  // Admin-only full repository & user directory subscriptions
+  // Employees Subscription (Full for Admin, Own Email match for Staff)
+  useEffect(() => {
+    if (!authReady || !authUser) return;
+    const isRootAdmin = authUser.email === ADMIN_EMAIL;
+    const q = isRootAdmin
+      ? collection(db, 'employees')
+      : query(collection(db, 'employees'), where('email', '==', authUser.email || ''));
+
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        const list = snap.docs.map((d) => d.data() as EmployeeRecord);
+        list.sort((a, b) => a.name.localeCompare(b.name));
+        setEmployees(list);
+      },
+      (error) => handleFirestoreError(error, OperationType.LIST, 'employees')
+    );
+    return () => unsub();
+  }, [authReady, authUser]);
+
+  // Admin-only full attendance & user directory subscriptions
   useEffect(() => {
     if (!authReady || !authUser || authUser.email !== ADMIN_EMAIL) return;
 
@@ -247,6 +356,30 @@ export default function App() {
       unsubAllUsers();
     };
   }, [authReady, authUser]);
+
+  // Auto-sync matching employee master record onto user profile if NIP is empty
+  useEffect(() => {
+    if (!authUser || !profile || employees.length === 0) return;
+    if (profile.nip && profile.nip.trim().length > 0) return;
+    const match = employees.find(
+      (e) => e.email && e.email.toLowerCase() === (authUser.email || '').toLowerCase()
+    );
+    if (!match) return;
+    const updates: Record<string, unknown> = {
+      name: clampStr(match.name || profile.name, 100),
+      nip: clampStr(match.nip, 40),
+      unit: clampStr(match.jabatan || profile.unit, 80),
+      workcode: clampStr(match.workcode || DEFAULT_WORKCODE, 80),
+      updatedAt: serverTimestamp(),
+    };
+    if (!profile.homeLocked && match.homeLat !== 0 && match.homeLng !== 0) {
+      updates.homeAddress = clampStr(match.homeAddress, 260);
+      updates.homeLat = match.homeLat;
+      updates.homeLng = match.homeLng;
+      updates.homeLocked = match.homeLocked;
+    }
+    void updateDoc(doc(db, 'users', authUser.uid), updates);
+  }, [authUser, profile, employees]);
 
   // Geolocation fetcher
   const refreshLocation = useCallback(() => {
@@ -302,8 +435,8 @@ export default function App() {
   const targetCoords = useMemo(() => {
     if (workMode === 'WFO') {
       return {
-        name: SMAN9_SURABAYA.name,
-        address: SMAN9_SURABAYA.address,
+        name: schoolConfig.schoolName || SMAN9_SURABAYA.name,
+        address: schoolConfig.schoolAddress || SMAN9_SURABAYA.address,
         lat: SMAN9_SURABAYA.latitude,
         lng: SMAN9_SURABAYA.longitude,
         radius: SMAN9_SURABAYA.radiusMeters,
@@ -316,7 +449,7 @@ export default function App() {
       lng: profile?.homeLng || 0,
       radius: WFH_RADIUS_METERS,
     };
-  }, [workMode, profile]);
+  }, [workMode, profile, schoolConfig]);
 
   const distanceMeters = useMemo(() => {
     if (!geoState) return null;
@@ -378,6 +511,7 @@ export default function App() {
       userName: clampStr(profile.name, 100),
       userNip: clampStr(profile.nip, 40),
       userUnit: clampStr(profile.unit, 80),
+      workcode: clampStr(activeWorkcode, 80),
       dateKey: currentWib.dateKey,
       monthKey: currentWib.monthKey,
       yearKey: currentWib.yearKey,
@@ -432,6 +566,7 @@ export default function App() {
       name: clampStr(updates.name, 100),
       nip: clampStr(updates.nip, 40),
       unit: clampStr(updates.unit, 80),
+      workcode: clampStr(activeWorkcode, 80),
       updatedAt: serverTimestamp(),
     };
 
@@ -528,6 +663,217 @@ export default function App() {
     }
   };
 
+  // Employee DB Handlers
+  const handleAddOrUpdateEmployee = async (
+    emp: Omit<EmployeeRecord, 'createdAt' | 'updatedAt'>
+  ) => {
+    if (!isAdmin) return;
+    try {
+      const ref = doc(db, 'employees', emp.id);
+      const snap = await getDoc(ref);
+      if (snap.exists()) {
+        await updateDoc(ref, {
+          ...emp,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await setDoc(ref, {
+          ...emp,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, `employees/${emp.id}`);
+    }
+  };
+
+  const handleBatchUploadEmployees = async (
+    rows: Array<Omit<EmployeeRecord, 'createdAt' | 'updatedAt'>>,
+    lockSecured: boolean
+  ) => {
+    if (!isAdmin) return;
+    const chunkSize = 400;
+    try {
+      for (let i = 0; i < rows.length; i += chunkSize) {
+        const slice = rows.slice(i, i + chunkSize);
+        const batch = writeBatch(db);
+        for (const emp of slice) {
+          const ref = doc(db, 'employees', emp.id);
+          batch.set(ref, {
+            ...emp,
+            isSecured: lockSecured,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        await batch.commit();
+      }
+      setToastMsg({
+        type: 'success',
+        text: `${rows.length} data pegawai berhasil diunggah, disimpan, dan diamankan.`,
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, 'employees');
+    }
+  };
+
+  const handleToggleSecureEmployee = async (emp: EmployeeRecord) => {
+    if (!isAdmin) return;
+    try {
+      await updateDoc(doc(db, 'employees', emp.id), {
+        isSecured: !emp.isSecured,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `employees/${emp.id}`);
+    }
+  };
+
+  const handleSecureAllEmployees = async () => {
+    if (!isAdmin) return;
+    const unlocked = employees.filter((e) => !e.isSecured);
+    if (unlocked.length === 0) return;
+    try {
+      const batch = writeBatch(db);
+      for (const emp of unlocked) {
+        batch.update(doc(db, 'employees', emp.id), {
+          isSecured: true,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+      setToastMsg({
+        type: 'success',
+        text: `${unlocked.length} data pegawai telah dikunci & diamankan.`,
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, 'employees');
+    }
+  };
+
+  const handleDeleteEmployee = async (emp: EmployeeRecord) => {
+    if (!isAdmin || emp.isSecured) return;
+    try {
+      await deleteDoc(doc(db, 'employees', emp.id));
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `employees/${emp.id}`);
+    }
+  };
+
+  // School Kop & Workcode Config Handler
+  const handleSaveSchoolConfig = async (cfg: Omit<SchoolConfig, 'updatedAt'>) => {
+    if (!authUser || !isAdmin) return;
+    const ref = doc(db, 'settings', 'schoolConfig');
+    const payload: SchoolConfig = {
+      id: 'schoolConfig',
+      headerLine1: clampStr(cfg.headerLine1, 120),
+      headerLine2: clampStr(cfg.headerLine2, 120),
+      schoolName: clampStr(cfg.schoolName, 120) || 'SMA NEGERI 9 SURABAYA',
+      schoolAddress: clampStr(cfg.schoolAddress, 260),
+      schoolContact: clampStr(cfg.schoolContact, 200),
+      npsn: clampStr(cfg.npsn, 30),
+      webUrl: clampStr(cfg.webUrl || DEFAULT_PUBLIC_WEB_URL, 240),
+      workcode: clampStr(cfg.workcode, 80) || DEFAULT_WORKCODE,
+      kepalaSekolah: clampStr(cfg.kepalaSekolah, 100),
+      kepalaSekolahNip: clampStr(cfg.kepalaSekolahNip, 40),
+      logoDataUrl: (cfg.logoDataUrl || '').slice(0, 350000),
+      updatedBy: clampStr(authUser.email || 'admin', 160),
+      updatedAt: serverTimestamp(),
+    };
+    try {
+      await setDoc(ref, payload);
+      setToastMsg({
+        type: 'success',
+        text: 'Konfigurasi Kop SMA Negeri 9 Surabaya dan Workcode berhasil disimpan.',
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, 'settings/schoolConfig');
+    }
+  };
+
+  // Backup Restore Handler
+  const handleRestoreBackup = async (
+    snapshot: BackupSnapshot,
+    options: { restoreConfig: boolean; restoreEmployees: boolean; restoreAttendance: boolean }
+  ): Promise<{ employeesRestored: number; attendanceRestored: number }> => {
+    if (!authUser || !isAdmin) return { employeesRestored: 0, attendanceRestored: 0 };
+
+    let employeesRestored = 0;
+    let attendanceRestored = 0;
+
+    try {
+      if (options.restoreConfig && snapshot.schoolConfig) {
+        await handleSaveSchoolConfig(snapshot.schoolConfig);
+      }
+
+      if (options.restoreEmployees && Array.isArray(snapshot.employees)) {
+        const chunkSize = 400;
+        for (let i = 0; i < snapshot.employees.length; i += chunkSize) {
+          const slice = snapshot.employees.slice(i, i + chunkSize);
+          const batch = writeBatch(db);
+          for (const emp of slice) {
+            const safeId = (emp.id || `emp_${emp.nip}`).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
+            if (!safeId || !emp.name || !emp.nip) continue;
+            batch.set(doc(db, 'employees', safeId), {
+              id: safeId,
+              nip: clampStr(emp.nip, 40),
+              name: clampStr(emp.name, 100),
+              jabatan: clampStr(emp.jabatan || '', 80),
+              golongan: clampStr(emp.golongan || '-', 40),
+              email: clampStr(emp.email || '', 160),
+              workcode: clampStr(emp.workcode || DEFAULT_WORKCODE, 80),
+              homeAddress: clampStr(emp.homeAddress || '', 260),
+              homeLat: Number(emp.homeLat) || 0,
+              homeLng: Number(emp.homeLng) || 0,
+              homeLocked: Boolean(emp.homeLocked),
+              isSecured: Boolean(emp.isSecured ?? true),
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+            employeesRestored++;
+          }
+          await batch.commit();
+        }
+      }
+
+      if (options.restoreAttendance && Array.isArray(snapshot.attendance)) {
+        const chunkSize = 350;
+        for (let i = 0; i < snapshot.attendance.length; i += chunkSize) {
+          const slice = snapshot.attendance.slice(i, i + chunkSize);
+          const batch = writeBatch(db);
+          for (const rec of slice) {
+            const safeId = (rec.id || `att_${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
+            if (!safeId || !rec.dateKey || !rec.timeWib) continue;
+            batch.set(doc(db, 'attendance', safeId), {
+              ...rec,
+              id: safeId,
+              uid: (rec.uid || authUser.uid).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128),
+              userName: clampStr(rec.userName || 'Pegawai', 100),
+              userNip: clampStr(rec.userNip || '', 40),
+              userUnit: clampStr(rec.userUnit || '', 80),
+              workcode: clampStr(rec.workcode || DEFAULT_WORKCODE, 80),
+              locationLabel: clampStr(rec.locationLabel || 'SMA Negeri 9 Surabaya', 260),
+              notes: clampStr(rec.notes || '', 240),
+              isWithinRadius: true,
+              photoDataUrl: (rec.photoDataUrl || 'data:image/jpeg;base64,RESTORED_ENTRY').slice(
+                0,
+                450000
+              ),
+              createdAt: serverTimestamp(),
+            });
+            attendanceRestored++;
+          }
+          await batch.commit();
+        }
+      }
+
+      return { employeesRestored, attendanceRestored };
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, 'backup_restore');
+    }
+  };
+
   if (!authReady) {
     return (
       <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
@@ -538,7 +884,8 @@ export default function App() {
     );
   }
 
-  // Unauthenticated Landing / Login Gate
+  const brandLogoSrc = schoolConfig.logoDataUrl || DEFAULT_EMBLEM_PATH;
+
   if (!authUser || !profile) {
     return (
       <div className="min-h-screen bg-slate-50 flex flex-col justify-between">
@@ -546,7 +893,7 @@ export default function App() {
           <div className="max-w-6xl mx-auto px-6 py-4 flex items-center justify-between gap-8">
             <div className="flex items-center gap-3 whitespace-nowrap shrink-0">
               <img
-                src={EMBLEM_SRC}
+                src={brandLogoSrc}
                 alt="Logo SMA Negeri 9 Surabaya"
                 className="w-8 h-8 rounded object-contain"
                 referrerPolicy="no-referrer"
@@ -568,16 +915,16 @@ export default function App() {
 
         <main className="max-w-5xl mx-auto px-6 py-12 grid grid-cols-1 lg:grid-cols-12 gap-10 items-center">
           <div className="lg:col-span-7 space-y-5">
-            <p className="text-xs font-medium text-blue-700">
-              Jl. Wijaya Kusuma No. 48 · Ketabang · Surabaya
+            <p className="text-xs font-medium text-blue-700 font-mono">
+              {DEFAULT_WORKCODE}
             </p>
             <h1 className="font-display text-3xl sm:text-4xl font-bold tracking-tight text-slate-900 text-balance leading-tight">
               Sistem Presensi Digital Berbasis Geotag Radius 200 m
             </h1>
             <p className="text-sm sm:text-base text-slate-600 leading-relaxed max-w-xl">
               Presensi kehadiran guru dan tenaga kependidikan SMA Negeri 9 Surabaya dengan
-              verifikasi GPS presisi, swafoto berstempel geotag permanen, dukungan WFO dan WFH
-              titik rumah terkunci, serta repositori laporan harian, bulanan, dan tahunan.
+              verifikasi GPS presisi, swafoto berstempel geotag permanen, database pegawai
+              teramankan, kop surat terkonfigurasi, serta backup folder per periode tahun.
             </p>
 
             <div className="pt-2 flex flex-wrap items-center gap-4">
@@ -632,29 +979,75 @@ export default function App() {
                 <span className="font-semibold text-slate-900">Titik Rumah Terkunci</span>
               </div>
             </div>
+
+            <div className="pt-3 border-t border-slate-100 space-y-2">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="inline-flex items-center gap-1.5 font-medium text-slate-700">
+                  <Globe className="w-3.5 h-3.5 text-blue-700" />
+                  Alamat Telusur Web Global
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyPublicUrl()}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-700 hover:text-slate-900 whitespace-nowrap shrink-0"
+                  >
+                    <Copy className="w-3 h-3" />
+                    <span>{copiedPublicUrl ? 'Tersalin' : 'Salin'}</span>
+                  </button>
+                  <a
+                    href={publicWebUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-700 hover:underline whitespace-nowrap shrink-0"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    <span>Buka</span>
+                  </a>
+                </div>
+              </div>
+              <p className="text-[11px] font-mono text-slate-600 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 break-all">
+                {publicWebUrl}
+              </p>
+            </div>
           </div>
         </main>
 
         <footer className="border-t border-slate-200 bg-white py-4 px-6 text-center text-xs text-slate-500">
-          SMA Negeri 9 Surabaya · Repositori Presensi Terpadu WIB
+          SMA Negeri 9 Surabaya · {DEFAULT_WORKCODE} ·{' '}
+          <a
+            href={publicWebUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="font-mono text-blue-700 hover:underline"
+          >
+            {publicWebUrl}
+          </a>
         </footer>
       </div>
     );
   }
+
+  const navItems: Array<{ key: NavTab; label: string }> = [
+    { key: 'presensi', label: 'Presensi' },
+    { key: 'repositori', label: 'Repositori' },
+    { key: 'pegawai', label: 'Pegawai' },
+    { key: 'kop_backup', label: 'Kop & Backup' },
+    { key: 'profil', label: 'Profil & WFH' },
+  ];
 
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col">
       {/* Top Bar Contract: Exactly 3 zones separated by gap-8 */}
       <header className="bg-white border-b border-slate-200 sticky top-0 z-30">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-8">
-          {/* Zone 1: Single-line Brand Wordmark */}
           <button
             type="button"
             onClick={() => setActiveNav('presensi')}
             className="flex items-center gap-2.5 text-left whitespace-nowrap shrink-0"
           >
             <img
-              src={EMBLEM_SRC}
+              src={brandLogoSrc}
               alt="Logo SMAN 9 Surabaya"
               className="w-7 h-7 rounded object-contain"
               referrerPolicy="no-referrer"
@@ -664,44 +1057,23 @@ export default function App() {
             </span>
           </button>
 
-          {/* Zone 2: Concise single-line nav links */}
-          <nav className="hidden md:flex items-center gap-6 text-sm font-medium">
-            <button
-              type="button"
-              onClick={() => setActiveNav('presensi')}
-              className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
-                activeNav === 'presensi'
-                  ? 'border-blue-700 text-slate-900'
-                  : 'border-transparent text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Presensi
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveNav('repositori')}
-              className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
-                activeNav === 'repositori'
-                  ? 'border-blue-700 text-slate-900'
-                  : 'border-transparent text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Repositori
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveNav('profil')}
-              className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
-                activeNav === 'profil'
-                  ? 'border-blue-700 text-slate-900'
-                  : 'border-transparent text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Profil &amp; WFH
-            </button>
+          <nav className="hidden md:flex items-center gap-5 text-sm font-medium">
+            {navItems.map((item) => (
+              <button
+                key={item.key}
+                type="button"
+                onClick={() => setActiveNav(item.key)}
+                className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                  activeNav === item.key
+                    ? 'border-blue-700 text-slate-900'
+                    : 'border-transparent text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
           </nav>
 
-          {/* Zone 3: 1 Primary Action */}
           <div className="flex items-center gap-3 shrink-0">
             <button
               type="button"
@@ -717,28 +1089,21 @@ export default function App() {
 
       {/* Mobile Compact Nav */}
       <div className="md:hidden bg-white border-b border-slate-200 px-4 py-2 flex items-center gap-2 overflow-x-auto">
-        {(['presensi', 'repositori', 'profil'] as NavTab[]).map((tab) => (
+        {navItems.map((item) => (
           <button
-            key={tab}
+            key={item.key}
             type="button"
-            onClick={() => setActiveNav(tab)}
+            onClick={() => setActiveNav(item.key)}
             className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap shrink-0 ${
-              activeNav === tab
-                ? 'bg-slate-900 text-white'
-                : 'text-slate-600 bg-slate-100'
+              activeNav === item.key ? 'bg-slate-900 text-white' : 'text-slate-600 bg-slate-100'
             }`}
           >
-            {tab === 'presensi'
-              ? 'Presensi'
-              : tab === 'repositori'
-              ? 'Repositori'
-              : 'Profil & WFH'}
+            {item.label}
           </button>
         ))}
       </div>
 
       <main className="max-w-6xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8 flex-1 space-y-6">
-        {/* Global Feedback Toast */}
         {toastMsg && (
           <div
             className={`px-4 py-3 rounded-xl border text-xs flex items-center justify-between gap-4 ${
@@ -761,7 +1126,6 @@ export default function App() {
         {/* VIEW 1: PRESENSI */}
         {activeNav === 'presensi' && (
           <div className="space-y-6">
-            {/* Hero Clock, User Identity & Mode Toolbar */}
             <div className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-5">
               <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-5">
                 <div>
@@ -769,6 +1133,8 @@ export default function App() {
                     <span className="font-medium text-slate-800">{profile.name}</span>
                     <span aria-hidden="true">·</span>
                     <span>{profile.unit || 'Pegawai SMAN 9 Surabaya'}</span>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono text-slate-700">{activeWorkcode}</span>
                     {isAdmin && (
                       <>
                         <span aria-hidden="true">·</span>
@@ -797,9 +1163,7 @@ export default function App() {
                   </p>
                 </div>
 
-                {/* Interactive Mode & Type Selectors */}
                 <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
-                  {/* WFO vs WFH */}
                   <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
                     <button
                       type="button"
@@ -827,7 +1191,6 @@ export default function App() {
                     </button>
                   </div>
 
-                  {/* Datang vs Pulang */}
                   <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
                     <button
                       type="button"
@@ -855,7 +1218,6 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Today's Status Strip */}
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-4 border-t border-slate-100 text-xs">
                 <div className="flex items-center justify-between gap-2 p-3 rounded-lg bg-slate-50 border border-slate-200/70">
                   <div>
@@ -908,7 +1270,6 @@ export default function App() {
               </div>
             </div>
 
-            {/* Main 2-Column Capture Workspace */}
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
               <div className="lg:col-span-6 flex flex-col">
                 <GeofenceRadar
@@ -932,6 +1293,7 @@ export default function App() {
               <div className="lg:col-span-6 flex flex-col">
                 <CameraGeotagCapture
                   profile={profile}
+                  workcode={activeWorkcode}
                   attendanceType={attendanceType}
                   workMode={workMode}
                   geoState={geoState}
@@ -948,10 +1310,11 @@ export default function App() {
           </div>
         )}
 
-        {/* VIEW 2: REPOSITORI (HARIAN, BULANAN, TAHUNAN) */}
+        {/* VIEW 2: REPOSITORI */}
         {activeNav === 'repositori' && (
           <RepositoryView
             profile={profile}
+            schoolConfig={schoolConfig}
             isAdmin={isAdmin}
             records={myRecords}
             allRecords={allRecords}
@@ -962,7 +1325,33 @@ export default function App() {
           />
         )}
 
-        {/* VIEW 3: PROFIL & PENGUNCIAN WFH */}
+        {/* VIEW 3: DATABASE PEGAWAI */}
+        {activeNav === 'pegawai' && (
+          <EmployeeDbPanel
+            employees={employees}
+            isAdmin={isAdmin}
+            defaultWorkcode={schoolConfig.workcode || DEFAULT_WORKCODE}
+            onAddOrUpdateEmployee={handleAddOrUpdateEmployee}
+            onBatchUploadEmployees={handleBatchUploadEmployees}
+            onToggleSecureEmployee={handleToggleSecureEmployee}
+            onSecureAllEmployees={handleSecureAllEmployees}
+            onDeleteEmployee={handleDeleteEmployee}
+          />
+        )}
+
+        {/* VIEW 4: KOP SURAT, BACKUP/RESTORE & FOLDER PERIODE */}
+        {activeNav === 'kop_backup' && (
+          <KopAndBackupPanel
+            schoolConfig={schoolConfig}
+            isAdmin={isAdmin}
+            employees={employees}
+            attendanceRecords={isAdmin ? allRecords : myRecords}
+            onSaveSchoolConfig={handleSaveSchoolConfig}
+            onRestoreBackup={handleRestoreBackup}
+          />
+        )}
+
+        {/* VIEW 5: PROFIL & PENGUNCIAN WFH */}
         {activeNav === 'profil' && (
           <WfhProfilePanel
             profile={profile}
@@ -977,8 +1366,31 @@ export default function App() {
         )}
       </main>
 
-      <footer className="border-t border-slate-200 bg-white py-4 px-6 text-center text-xs text-slate-500">
-        e-Presensi SMA Negeri 9 Surabaya · Jl. Wijaya Kusuma No. 48 Surabaya · Zona Waktu WIB
+      <footer className="border-t border-slate-200 bg-white py-4 px-6">
+        <div className="max-w-6xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500">
+          <span>
+            {schoolConfig.schoolName} · {activeWorkcode} · Zona Waktu WIB
+          </span>
+          <div className="flex items-center gap-2 min-w-0">
+            <Globe className="w-3.5 h-3.5 text-blue-700 shrink-0" />
+            <a
+              href={publicWebUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="font-mono text-slate-700 hover:text-blue-700 hover:underline truncate max-w-xs sm:max-w-md"
+            >
+              {publicWebUrl}
+            </a>
+            <button
+              type="button"
+              onClick={() => void handleCopyPublicUrl()}
+              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded whitespace-nowrap shrink-0"
+            >
+              <Copy className="w-3 h-3" />
+              <span>{copiedPublicUrl ? 'Tersalin' : 'Salin Web'}</span>
+            </button>
+          </div>
+        </div>
       </footer>
     </div>
   );

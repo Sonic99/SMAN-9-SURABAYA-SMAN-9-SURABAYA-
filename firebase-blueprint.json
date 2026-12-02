@@ -8,69 +8,200 @@
         "uid": {
           "type": "string",
           "pattern": "^[a-zA-Z0-9_\\-]+$",
-          "maxLength": 128,
-          "description": "Firebase Auth UID pemilik profil"
+          "maxLength": 128
         },
         "name": {
           "type": "string",
           "minLength": 2,
-          "maxLength": 100,
-          "description": "Nama lengkap pegawai atau guru"
+          "maxLength": 100
         },
         "email": {
           "type": "string",
           "format": "email",
-          "maxLength": 160,
-          "description": "Alamat email resmi"
+          "maxLength": 160
         },
         "nip": {
           "type": "string",
-          "maxLength": 40,
-          "description": "NIP / NUPTK / ID Pegawai"
+          "maxLength": 40
         },
         "unit": {
           "type": "string",
+          "maxLength": 80
+        },
+        "workcode": {
+          "type": "string",
           "maxLength": 80,
-          "description": "Jabatan atau mata pelajaran / unit kerja"
+          "description": "Kode kerja resmi, default ( JATIM ) SEKOLAH 5 HARI_DINDIK"
         },
         "role": {
           "type": "string",
-          "enum": ["staff", "admin"],
-          "description": "Peran pengguna di sistem"
+          "enum": ["staff", "admin"]
         },
         "homeAddress": {
           "type": "string",
-          "maxLength": 260,
-          "description": "Alamat rumah lengkap untuk presensi WFH"
+          "maxLength": 260
         },
         "homeLat": {
-          "type": "number",
-          "description": "Latitude titik geotag alamat rumah"
+          "type": "number"
         },
         "homeLng": {
-          "type": "number",
-          "description": "Longitude titik geotag alamat rumah"
+          "type": "number"
         },
         "homeLocked": {
-          "type": "boolean",
-          "description": "Status penguncian titik koordinat rumah WFH"
+          "type": "boolean"
         },
         "createdAt": {
           "type": "string",
-          "format": "date-time",
-          "description": "Waktu pembuatan profil (server timestamp)"
+          "format": "date-time"
         },
         "updatedAt": {
           "type": "string",
-          "format": "date-time",
-          "description": "Waktu pembaruan profil terakhir (server timestamp)"
+          "format": "date-time"
         }
       },
       "required": ["uid", "name", "email", "nip", "unit", "role", "homeAddress", "homeLat", "homeLng", "homeLocked", "createdAt", "updatedAt"]
     },
+    "EmployeeRecord": {
+      "title": "EmployeeRecord",
+      "description": "Master database pegawai dan guru SMA Negeri 9 Surabaya yang dapat diunggah, disimpan, dan diamankan.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 128
+        },
+        "nip": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "jabatan": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "golongan": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "workcode": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "homeAddress": {
+          "type": "string",
+          "maxLength": 260
+        },
+        "homeLat": {
+          "type": "number"
+        },
+        "homeLng": {
+          "type": "number"
+        },
+        "homeLocked": {
+          "type": "boolean"
+        },
+        "isSecured": {
+          "type": "boolean",
+          "description": "Status pengamanan data pegawai agar tidak terhapus atau tertimpa"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id", "nip", "name", "jabatan", "golongan", "email", "workcode",
+        "homeAddress", "homeLat", "homeLng", "homeLocked", "isSecured",
+        "createdAt", "updatedAt"
+      ]
+    },
+    "SchoolConfig": {
+      "title": "SchoolConfig",
+      "description": "Konfigurasi Kop Resmi SMA Negeri 9 Surabaya dan Workcode aktif.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 64
+        },
+        "headerLine1": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "headerLine2": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "schoolName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "schoolAddress": {
+          "type": "string",
+          "maxLength": 260
+        },
+        "schoolContact": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "npsn": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "webUrl": {
+          "type": "string",
+          "maxLength": 240,
+          "description": "Alamat web publik resmi aplikasi untuk telusur global"
+        },
+        "workcode": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "kepalaSekolah": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "kepalaSekolahNip": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "logoDataUrl": {
+          "type": "string",
+          "maxLength": 350000
+        },
+        "updatedBy": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id", "headerLine1", "headerLine2", "schoolName", "schoolAddress",
+        "schoolContact", "npsn", "workcode", "kepalaSekolah", "kepalaSekolahNip",
+        "logoDataUrl", "updatedBy", "updatedAt"
+      ]
+    },
     "AttendanceRecord": {
       "title": "AttendanceRecord",
-      "description": "Catatan presensi datang atau pulang pegawai dengan foto ber-geotag dan data pengelompokan harian, bulanan, tahunan.",
+      "description": "Catatan presensi datang atau pulang pegawai dengan foto ber-geotag, workcode, dan data pengelompokan harian, bulanan, tahunan.",
       "type": "object",
       "properties": {
         "id": {
@@ -96,27 +227,27 @@
           "type": "string",
           "maxLength": 80
         },
+        "workcode": {
+          "type": "string",
+          "maxLength": 80
+        },
         "dateKey": {
           "type": "string",
           "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
-          "maxLength": 10,
-          "description": "Kunci tanggal WIB YYYY-MM-DD"
+          "maxLength": 10
         },
         "monthKey": {
           "type": "string",
           "pattern": "^\\d{4}-\\d{2}$",
-          "maxLength": 7,
-          "description": "Kunci bulan YYYY-MM"
+          "maxLength": 7
         },
         "yearKey": {
           "type": "string",
           "pattern": "^\\d{4}$",
-          "maxLength": 4,
-          "description": "Kunci tahun YYYY"
+          "maxLength": 4
         },
         "dayOfWeek": {
-          "type": "number",
-          "description": "Indeks hari 0=Minggu s.d. 6=Sabtu"
+          "type": "number"
         },
         "type": {
           "type": "string",
@@ -166,8 +297,7 @@
         },
         "photoDataUrl": {
           "type": "string",
-          "maxLength": 450000,
-          "description": "Foto JPEG dengan tempelan geotag permanen"
+          "maxLength": 450000
         },
         "createdAt": {
           "type": "string",
@@ -260,6 +390,14 @@
     "/users/{uid}": {
       "schema": { "$ref": "#/entities/UserProfile" },
       "description": "Profil pegawai dan konfigurasi titik geotag rumah WFH terkunci."
+    },
+    "/employees/{empId}": {
+      "schema": { "$ref": "#/entities/EmployeeRecord" },
+      "description": "Master database pegawai yang dapat diunggah, disimpan, dan diamankan."
+    },
+    "/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/SchoolConfig" },
+      "description": "Konfigurasi Kop Resmi SMA Negeri 9 Surabaya dan workcode."
     },
     "/attendance/{recordId}": {
       "schema": { "$ref": "#/entities/AttendanceRecord" },

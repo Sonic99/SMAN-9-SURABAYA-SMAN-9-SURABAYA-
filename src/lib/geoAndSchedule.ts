@@ -1,4 +1,9 @@
-import { AttendanceStatus, AttendanceType, WorkMode } from '../types/attendance';
+import { AttendanceStatus, AttendanceType, SchoolConfig, WorkMode } from '../types/attendance';
+
+export const DEFAULT_WORKCODE = '( JATIM ) SEKOLAH 5 HARI_DINDIK';
+export const DEFAULT_PUBLIC_WEB_URL =
+  'https://ais-pre-6xkuxl5m5ibqz5ju3tsgdd-924155175107.asia-east1.run.app';
+export const DEFAULT_EMBLEM_PATH = '/src/assets/images/sman9_school_emblem_1796174483104.jpg';
 
 export const SMAN9_SURABAYA = {
   name: 'SMA Negeri 9 Surabaya',
@@ -6,6 +11,22 @@ export const SMAN9_SURABAYA = {
   latitude: -7.2575,
   longitude: 112.7502,
   radiusMeters: 200,
+};
+
+export const DEFAULT_SCHOOL_CONFIG: Omit<SchoolConfig, 'updatedAt'> = {
+  id: 'schoolConfig',
+  headerLine1: 'PEMERINTAH PROVINSI JAWA TIMUR',
+  headerLine2: 'DINAS PENDIDIKAN',
+  schoolName: 'SMA NEGERI 9 SURABAYA',
+  schoolAddress: 'Jl. Wijaya Kusuma No. 48, Ketabang, Kec. Genteng, Kota Surabaya 60272',
+  schoolContact: 'Telp. (031) 5341175 · Laman: www.sman9sby.sch.id · Email: smanixsurabaya@gmail.com',
+  npsn: '20532245',
+  webUrl: DEFAULT_PUBLIC_WEB_URL,
+  workcode: DEFAULT_WORKCODE,
+  kepalaSekolah: 'Kepala SMA Negeri 9 Surabaya',
+  kepalaSekolahNip: '-',
+  logoDataUrl: '',
+  updatedBy: 'sistem',
 };
 
 export const WFH_RADIUS_METERS = 200;
@@ -150,7 +171,6 @@ export function evaluateAttendanceSchedule(
   const targetDepartureLabel = isFriday ? '16:00 WIB' : '15:30 WIB';
 
   if (type === 'datang') {
-    // Batas absen datang: 07:00:59 WIB
     const targetStartSeconds = 7 * 3600 + 59;
     if (totalSeconds <= targetStartSeconds) {
       return {
@@ -171,7 +191,6 @@ export function evaluateAttendanceSchedule(
     };
   }
 
-  // Absen pulang: Senin-Kamis 15:30 WIB, Jumat 16:00 WIB
   const targetEndSeconds = targetDepartureMinutes * 60;
   if (totalSeconds >= targetEndSeconds) {
     return {
@@ -235,6 +254,7 @@ export async function reverseGeocode(lat: number, lng: number): Promise<string> 
 export interface GeotagStampMetadata {
   userName: string;
   userNip: string;
+  workcode?: string;
   type: AttendanceType;
   workMode: WorkMode;
   status: AttendanceStatus;
@@ -266,14 +286,11 @@ export function burnGeotagToPhoto(
   const ctx = canvas.getContext('2d');
   if (!ctx) return '';
 
-  // Mirror webcam feed horizontally only if video element is mirrored in preview;
-  // draw clean un-mirrored image for accurate readable text & facial evidence
   ctx.drawImage(source, 0, 0, targetWidth, targetHeight);
 
-  const bannerHeight = 148;
+  const bannerHeight = 154;
   const yStart = targetHeight - bannerHeight;
 
-  // Measured contrast scrim
   const grad = ctx.createLinearGradient(0, yStart - 28, 0, targetHeight);
   grad.addColorStop(0, 'rgba(15, 23, 42, 0)');
   grad.addColorStop(0.22, 'rgba(15, 23, 42, 0.86)');
@@ -281,18 +298,15 @@ export function burnGeotagToPhoto(
   ctx.fillStyle = grad;
   ctx.fillRect(0, yStart - 28, targetWidth, bannerHeight + 28);
 
-  // Subtle top gold accent rule inside stamp
   ctx.fillStyle = '#EAB308';
   ctx.fillRect(20, yStart + 6, 48, 3);
 
-  // Header line
   ctx.fillStyle = '#F8FAFC';
   ctx.font = 'bold 15px "Plus Jakarta Sans", system-ui, sans-serif';
   const modeLabel = meta.workMode === 'WFO' ? 'WFO · SMAN 9 SURABAYA' : 'WFH · ALAMAT RUMAH TERKUNCI';
   const typeLabel = meta.type === 'datang' ? 'ABSEN DATANG' : 'ABSEN PULANG';
   ctx.fillText(`SMA NEGERI 9 SURABAYA  |  ${typeLabel} (${modeLabel})`, 20, yStart + 28);
 
-  // Status badge on right
   const statusColor =
     meta.status === 'Tepat Waktu' || meta.status === 'Sesuai Jadwal'
       ? '#4ADE80'
@@ -303,18 +317,15 @@ export function burnGeotagToPhoto(
   const statusWidth = ctx.measureText(statusText).width;
   ctx.fillText(statusText, targetWidth - statusWidth - 20, yStart + 28);
 
-  // Employee Name & NIP
   ctx.fillStyle = '#FFFFFF';
   ctx.font = '600 14px "DM Sans", system-ui, sans-serif';
   const nipPart = meta.userNip ? `NIP/ID: ${meta.userNip}` : 'Pegawai Terverifikasi';
   ctx.fillText(`${meta.userName}  ·  ${nipPart}`, 20, yStart + 52);
 
-  // Date & WIB Time
   ctx.fillStyle = '#CBD5E1';
   ctx.font = '500 13px "JetBrains Mono", monospace';
   ctx.fillText(`${meta.formattedDate}  ·  ${meta.timeWib} WIB`, 20, yStart + 74);
 
-  // Geotag Coordinates & Distance
   ctx.fillStyle = '#93C5FD';
   ctx.font = '500 12px "JetBrains Mono", monospace';
   ctx.fillText(
@@ -325,7 +336,6 @@ export function burnGeotagToPhoto(
     yStart + 96
   );
 
-  // Location label (truncated cleanly)
   ctx.fillStyle = '#E2E8F0';
   ctx.font = '400 12px "DM Sans", system-ui, sans-serif';
   const maxLabelChars = 76;
@@ -337,9 +347,9 @@ export function burnGeotagToPhoto(
 
   ctx.fillStyle = '#94A3B8';
   ctx.font = '400 11px "JetBrains Mono", monospace';
-  ctx.fillText('Terverifikasi Geotag Radius 200 m · e-Presensi SMAN 9 Surabaya', 20, yStart + 137);
+  const wc = meta.workcode || DEFAULT_WORKCODE;
+  ctx.fillText(`Workcode: ${wc}`, 20, yStart + 139);
 
-  // Compress JPEG cleanly so it stays well within Firestore 1MB doc limit
   let dataUrl = canvas.toDataURL('image/jpeg', 0.78);
   if (dataUrl.length > 380000) {
     dataUrl = canvas.toDataURL('image/jpeg', 0.6);

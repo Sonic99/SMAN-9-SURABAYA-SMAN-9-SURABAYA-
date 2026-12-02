@@ -7,15 +7,19 @@ import {
   ExternalLink,
   Eye,
   FileSpreadsheet,
+  Printer,
   Search,
   Trash2,
   X,
 } from 'lucide-react';
-import { AttendanceRecord, UserProfile } from '../types/attendance';
+import { AttendanceRecord, SchoolConfig, UserProfile } from '../types/attendance';
 import { BULAN_INDONESIA, formatDistance, getWibTimeParts } from '../lib/geoAndSchedule';
+import { buildKopHtmlReport, recordsToCsv } from '../lib/zipAndFolderExport';
+import { SchoolKopHeader } from './SchoolKopHeader';
 
 interface RepositoryViewProps {
   profile: UserProfile;
+  schoolConfig: Omit<SchoolConfig, 'updatedAt'>;
   isAdmin: boolean;
   records: AttendanceRecord[];
   allRecords: AttendanceRecord[];
@@ -28,6 +32,7 @@ interface RepositoryViewProps {
 type RepoTab = 'harian' | 'bulanan' | 'tahunan';
 
 export const RepositoryView: React.FC<RepositoryViewProps> = ({
+  schoolConfig,
   isAdmin,
   records,
   allRecords,
@@ -64,13 +69,11 @@ export const RepositoryView: React.FC<RepositoryViewProps> = ({
     });
   }, [activeSource, modeFilter, searchQuery]);
 
-  // 1. Daily records
   const dailyRecords = useMemo(
     () => filteredByModeAndSearch.filter((r) => r.dateKey === selectedDate),
     [filteredByModeAndSearch, selectedDate]
   );
 
-  // 2. Monthly records & daily grouped rows
   const monthlyRecords = useMemo(
     () => filteredByModeAndSearch.filter((r) => r.monthKey === selectedMonth),
     [filteredByModeAndSearch, selectedMonth]
@@ -101,7 +104,6 @@ export const RepositoryView: React.FC<RepositoryViewProps> = ({
     };
   }, [monthlyRecords]);
 
-  // 3. Yearly records grouped by 12 months
   const yearlyRecords = useMemo(
     () => filteredByModeAndSearch.filter((r) => r.yearKey === selectedYear),
     [filteredByModeAndSearch, selectedYear]
@@ -142,58 +144,42 @@ export const RepositoryView: React.FC<RepositoryViewProps> = ({
   }, [yearlyRecords, selectedYear]);
 
   const exportCsv = (rowsToExport: AttendanceRecord[], filename: string) => {
-    const header = [
-      'Tanggal (WIB)',
-      'Jam (WIB)',
-      'Nama',
-      'NIP/ID',
-      'Unit',
-      'Jenis',
-      'Mode',
-      'Status',
-      'Telat (Menit)',
-      'Pulang Awal (Menit)',
-      'Latitude',
-      'Longitude',
-      'Jarak (m)',
-      'Lokasi',
-      'Catatan',
-    ];
-    const escapeCell = (val: string | number) =>
-      `"${String(val ?? '').replace(/"/g, '""')}"`;
-
-    const lines = [
-      header.map(escapeCell).join(','),
-      ...rowsToExport.map((r) =>
-        [
-          r.dateKey,
-          r.timeWib,
-          r.userName,
-          r.userNip,
-          r.userUnit,
-          r.type.toUpperCase(),
-          r.workMode,
-          r.status,
-          r.lateMinutes,
-          r.earlyLeaveMinutes,
-          r.latitude,
-          r.longitude,
-          r.distanceMeters,
-          r.locationLabel,
-          r.notes,
-        ]
-          .map(escapeCell)
-          .join(',')
-      ),
-    ];
-
-    const blob = new Blob(['\uFEFF' + lines.join('\n')], {
+    const csv = recordsToCsv(rowsToExport);
+    const blob = new Blob([csv], {
       type: 'text/csv;charset=utf-8;',
     });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
     a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handlePrintWithKop = () => {
+    const rows =
+      activeTab === 'harian'
+        ? dailyRecords
+        : activeTab === 'bulanan'
+        ? monthlyRecords
+        : yearlyRecords;
+    const title =
+      activeTab === 'harian'
+        ? `LAPORAN PRESENSI HARIAN (${selectedDate})`
+        : activeTab === 'bulanan'
+        ? `LAPORAN PRESENSI BULANAN (${selectedMonth})`
+        : `LAPORAN PRESENSI TAHUNAN (${selectedYear})`;
+    const html = buildKopHtmlReport(
+      title,
+      `Total Entri: ${rows.length} · Mode Filter: ${modeFilter}`,
+      schoolConfig,
+      rows
+    );
+    const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `Laporan_Kop_Resmi_SMAN9_${activeTab}.html`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -218,11 +204,13 @@ export const RepositoryView: React.FC<RepositoryViewProps> = ({
 
   return (
     <div className="space-y-6">
+      <SchoolKopHeader config={schoolConfig} compact />
+
       {/* Header & Controls */}
       <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
         <div>
           <p className="text-xs text-slate-500">
-            Repositori Database Terpusat SMA Negeri 9 Surabaya
+            Repositori Database Terpusat · {schoolConfig.workcode}
           </p>
           <h2 className="text-xl font-bold text-slate-900 mt-0.5">
             Arsip Presensi Harian, Bulanan &amp; Tahunan
@@ -342,8 +330,8 @@ export const RepositoryView: React.FC<RepositoryViewProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center gap-3 flex-1 sm:flex-initial justify-end">
-          <div className="relative min-w-[200px]">
+        <div className="flex items-center gap-2.5 flex-1 sm:flex-initial justify-end">
+          <div className="relative min-w-[180px]">
             <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               type="text"
@@ -353,6 +341,15 @@ export const RepositoryView: React.FC<RepositoryViewProps> = ({
               className="w-full pl-8 pr-3 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
             />
           </div>
+
+          <button
+            type="button"
+            onClick={handlePrintWithKop}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg transition-colors whitespace-nowrap shrink-0"
+          >
+            <Printer className="w-3.5 h-3.5" />
+            <span>Cetak Kop</span>
+          </button>
 
           <button
             type="button"

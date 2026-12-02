@@ -24,6 +24,7 @@ import {
 
 interface CameraGeotagCaptureProps {
   profile: UserProfile;
+  workcode: string;
   attendanceType: AttendanceType;
   workMode: WorkMode;
   geoState: GeoPositionState | null;
@@ -38,6 +39,7 @@ interface CameraGeotagCaptureProps {
 
 export const CameraGeotagCapture: React.FC<CameraGeotagCaptureProps> = ({
   profile,
+  workcode,
   attendanceType,
   workMode,
   geoState,
@@ -113,6 +115,7 @@ export const CameraGeotagCapture: React.FC<CameraGeotagCaptureProps> = ({
     return {
       userName: profile.name,
       userNip: profile.nip,
+      workcode,
       type: attendanceType,
       workMode,
       status: sched.status,

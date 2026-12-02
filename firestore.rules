@@ -44,7 +44,7 @@ service cloud.firestore {
         'createdAt', 'updatedAt'
       ])
       && data.keys().hasOnly([
-        'uid', 'name', 'email', 'nip', 'unit', 'role',
+        'uid', 'name', 'email', 'nip', 'unit', 'workcode', 'role',
         'homeAddress', 'homeLat', 'homeLng', 'homeLocked',
         'createdAt', 'updatedAt'
       ])
@@ -53,12 +53,67 @@ service cloud.firestore {
       && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
       && data.nip is string && data.nip.size() <= 40
       && data.unit is string && data.unit.size() <= 80
+      && (!('workcode' in data) || (data.workcode is string && data.workcode.size() <= 80))
       && data.role in ['staff', 'admin']
       && data.homeAddress is string && data.homeAddress.size() <= 260
       && data.homeLat is number && data.homeLat >= -90 && data.homeLat <= 90
       && data.homeLng is number && data.homeLng >= -180 && data.homeLng <= 180
       && data.homeLocked is bool
       && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidEmployee(data, empId) {
+      return data.keys().hasAll([
+        'id', 'nip', 'name', 'jabatan', 'golongan', 'email', 'workcode',
+        'homeAddress', 'homeLat', 'homeLng', 'homeLocked', 'isSecured',
+        'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'id', 'nip', 'name', 'jabatan', 'golongan', 'email', 'workcode',
+        'homeAddress', 'homeLat', 'homeLng', 'homeLocked', 'isSecured',
+        'createdAt', 'updatedAt'
+      ])
+      && data.id is string && data.id == empId && isValidId(data.id)
+      && data.nip is string && data.nip.size() >= 1 && data.nip.size() <= 40
+      && data.name is string && data.name.size() >= 2 && data.name.size() <= 100
+      && data.jabatan is string && data.jabatan.size() <= 80
+      && data.golongan is string && data.golongan.size() <= 40
+      && data.email is string && data.email.size() <= 160
+      && data.workcode is string && data.workcode.size() <= 80
+      && data.homeAddress is string && data.homeAddress.size() <= 260
+      && data.homeLat is number && data.homeLat >= -90 && data.homeLat <= 90
+      && data.homeLng is number && data.homeLng >= -180 && data.homeLng <= 180
+      && data.homeLocked is bool
+      && data.isSecured is bool
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidSchoolConfig(data, settingId) {
+      return data.keys().hasAll([
+        'id', 'headerLine1', 'headerLine2', 'schoolName', 'schoolAddress',
+        'schoolContact', 'npsn', 'workcode', 'kepalaSekolah', 'kepalaSekolahNip',
+        'logoDataUrl', 'updatedBy', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'id', 'headerLine1', 'headerLine2', 'schoolName', 'schoolAddress',
+        'schoolContact', 'npsn', 'webUrl', 'workcode', 'kepalaSekolah', 'kepalaSekolahNip',
+        'logoDataUrl', 'updatedBy', 'updatedAt'
+      ])
+      && data.id is string && data.id == settingId && isValidId(data.id)
+      && data.headerLine1 is string && data.headerLine1.size() <= 120
+      && data.headerLine2 is string && data.headerLine2.size() <= 120
+      && data.schoolName is string && data.schoolName.size() >= 2 && data.schoolName.size() <= 120
+      && data.schoolAddress is string && data.schoolAddress.size() <= 260
+      && data.schoolContact is string && data.schoolContact.size() <= 200
+      && data.npsn is string && data.npsn.size() <= 30
+      && (!('webUrl' in data) || (data.webUrl is string && data.webUrl.size() <= 240))
+      && data.workcode is string && data.workcode.size() <= 80
+      && data.kepalaSekolah is string && data.kepalaSekolah.size() <= 100
+      && data.kepalaSekolahNip is string && data.kepalaSekolahNip.size() <= 40
+      && data.logoDataUrl is string && data.logoDataUrl.size() <= 350000
+      && data.updatedBy is string && data.updatedBy.size() <= 160
       && data.updatedAt is timestamp;
     }
 
@@ -72,7 +127,7 @@ service cloud.firestore {
         'isWithinRadius', 'locationLabel', 'notes', 'photoDataUrl', 'createdAt'
       ])
       && data.keys().hasOnly([
-        'id', 'uid', 'userName', 'userNip', 'userUnit',
+        'id', 'uid', 'userName', 'userNip', 'userUnit', 'workcode',
         'dateKey', 'monthKey', 'yearKey', 'dayOfWeek',
         'type', 'workMode', 'timeWib', 'status',
         'lateMinutes', 'earlyLeaveMinutes',
@@ -84,6 +139,7 @@ service cloud.firestore {
       && data.userName is string && data.userName.size() >= 2 && data.userName.size() <= 100
       && data.userNip is string && data.userNip.size() <= 40
       && data.userUnit is string && data.userUnit.size() <= 80
+      && (!('workcode' in data) || (data.workcode is string && data.workcode.size() <= 80))
       && data.dateKey is string && data.dateKey.size() == 10 && data.dateKey.matches('^\\d{4}-\\d{2}-\\d{2}$')
       && data.monthKey is string && data.monthKey.size() == 7 && data.monthKey.matches('^\\d{4}-\\d{2}$')
       && data.yearKey is string && data.yearKey.size() == 4 && data.yearKey.matches('^\\d{4}$')
@@ -148,7 +204,8 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           (isOwner(uid) && incoming().role == 'staff' && incoming().email == request.auth.token.email) ||
-          (isBootstrappedAdmin() && isOwner(uid) && incoming().role == 'admin')
+          (isBootstrappedAdmin() && isOwner(uid) && incoming().role == 'admin') ||
+          isAdmin()
         );
 
       allow update: if isValidId(uid)
@@ -160,13 +217,13 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
-            'name', 'nip', 'unit', 'role', 'homeAddress', 'homeLat', 'homeLng', 'homeLocked', 'updatedAt'
+            'name', 'nip', 'unit', 'workcode', 'role', 'homeAddress', 'homeLat', 'homeLng', 'homeLocked', 'updatedAt'
           ])) ||
           (isOwner(uid)
             && incoming().role == existing().role
             && existing().homeLocked == false
             && incoming().diff(existing()).affectedKeys().hasOnly([
-              'name', 'nip', 'unit', 'homeAddress', 'homeLat', 'homeLng', 'homeLocked', 'updatedAt'
+              'name', 'nip', 'unit', 'workcode', 'homeAddress', 'homeLat', 'homeLng', 'homeLocked', 'updatedAt'
             ])) ||
           (isOwner(uid)
             && incoming().role == existing().role
@@ -176,14 +233,71 @@ service cloud.firestore {
             && incoming().homeLng == existing().homeLng
             && incoming().homeAddress == existing().homeAddress
             && incoming().diff(existing()).affectedKeys().hasOnly([
-              'name', 'nip', 'unit', 'updatedAt'
+              'name', 'nip', 'unit', 'workcode', 'updatedAt'
             ]))
         );
 
       allow delete: if isValidId(uid) && isAdmin();
     }
 
-    // 2. Attendance Repository (Daily, Monthly, Yearly)
+    // 2. Master Employee Directory (Upload, Save, Secure)
+    match /employees/{empId} {
+      allow get: if isValidId(empId) && isSignedIn() && (isAdmin() || existing().email == request.auth.token.email);
+      allow list: if isSignedIn() && (isBootstrappedAdmin() || existing().email == request.auth.token.email);
+
+      allow create: if isValidId(empId)
+        && isAdmin()
+        && isValidEmployee(incoming(), empId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(empId)
+        && isAdmin()
+        && isValidEmployee(incoming(), empId)
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Unlock or Lock security status
+          incoming().diff(existing()).affectedKeys().hasOnly(['isSecured', 'updatedAt']) ||
+          // Action: Edit employee details only when not locked, or when explicitly securing
+          (existing().isSecured == false && incoming().diff(existing()).affectedKeys().hasOnly([
+            'nip', 'name', 'jabatan', 'golongan', 'email', 'workcode',
+            'homeAddress', 'homeLat', 'homeLng', 'homeLocked', 'isSecured', 'updatedAt'
+          ]))
+        );
+
+      // Secured employee rows cannot be deleted until unlocked
+      allow delete: if isValidId(empId) && isAdmin() && existing().isSecured == false;
+    }
+
+    // 3. School Kop & Workcode Settings
+    match /settings/{settingId} {
+      allow get: if isValidId(settingId) && isSignedIn();
+      allow list: if false;
+
+      allow create: if isValidId(settingId)
+        && settingId == 'schoolConfig'
+        && isAdmin()
+        && isValidSchoolConfig(incoming(), settingId)
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(settingId)
+        && settingId == 'schoolConfig'
+        && isAdmin()
+        && isValidSchoolConfig(incoming(), settingId)
+        && incoming().id == existing().id
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'headerLine1', 'headerLine2', 'schoolName', 'schoolAddress',
+          'schoolContact', 'npsn', 'webUrl', 'workcode', 'kepalaSekolah', 'kepalaSekolahNip',
+          'logoDataUrl', 'updatedBy', 'updatedAt'
+        ]);
+
+      allow delete: if false;
+    }
+
+    // 4. Attendance Repository (Daily, Monthly, Yearly)
     match /attendance/{recordId} {
       allow get: if isValidId(recordId) && isSignedIn() && (existing().uid == request.auth.uid || isAdmin());
       allow list: if isSignedIn() && (existing().uid == request.auth.uid || isBootstrappedAdmin());
@@ -191,10 +305,12 @@ service cloud.firestore {
       allow create: if isValidId(recordId)
         && isSignedIn()
         && isValidAttendance(incoming(), recordId)
-        && incoming().uid == request.auth.uid
         && incoming().createdAt == request.time
         && incoming().isWithinRadius == true
-        && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+        && (
+          (incoming().uid == request.auth.uid && exists(/databases/$(database)/documents/users/$(request.auth.uid))) ||
+          isAdmin()
+        );
 
       allow update: if isValidId(recordId)
         && isAdmin()
@@ -202,12 +318,12 @@ service cloud.firestore {
         && incoming().uid == existing().uid
         && incoming().id == existing().id
         && incoming().createdAt == existing().createdAt
-        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'notes', 'lateMinutes', 'earlyLeaveMinutes']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'notes', 'lateMinutes', 'earlyLeaveMinutes', 'workcode']);
 
       allow delete: if isValidId(recordId) && isAdmin();
     }
 
-    // 3. WFH Home Coordinate Unlock Requests
+    // 5. WFH Home Coordinate Unlock Requests
     match /unlockRequests/{requestId} {
       allow get: if isValidId(requestId) && isSignedIn() && (existing().uid == request.auth.uid || isAdmin());
       allow list: if isSignedIn() && (existing().uid == request.auth.uid || isBootstrappedAdmin());
@@ -236,7 +352,7 @@ service cloud.firestore {
       allow delete: if isValidId(requestId) && (isAdmin() || (isSignedIn() && existing().uid == request.auth.uid && existing().status == 'pending'));
     }
 
-    // 4. Admin Registry
+    // 6. Admin Registry
     match /admins/{uid} {
       allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
       allow list: if isBootstrappedAdmin();

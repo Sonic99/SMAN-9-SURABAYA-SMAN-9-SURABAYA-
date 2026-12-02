@@ -9,6 +9,7 @@ export interface UserProfile {
   email: string;
   nip: string;
   unit: string;
+  workcode?: string;
   role: UserRole;
   homeAddress: string;
   homeLat: number;
@@ -18,12 +19,47 @@ export interface UserProfile {
   updatedAt?: unknown;
 }
 
+export interface EmployeeRecord {
+  id: string;
+  nip: string;
+  name: string;
+  jabatan: string;
+  golongan: string;
+  email: string;
+  workcode: string;
+  homeAddress: string;
+  homeLat: number;
+  homeLng: number;
+  homeLocked: boolean;
+  isSecured: boolean;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface SchoolConfig {
+  id: string;
+  headerLine1: string;
+  headerLine2: string;
+  schoolName: string;
+  schoolAddress: string;
+  schoolContact: string;
+  npsn: string;
+  webUrl?: string;
+  workcode: string;
+  kepalaSekolah: string;
+  kepalaSekolahNip: string;
+  logoDataUrl: string;
+  updatedBy: string;
+  updatedAt?: unknown;
+}
+
 export interface AttendanceRecord {
   id: string;
   uid: string;
   userName: string;
   userNip: string;
   userUnit: string;
+  workcode?: string;
   dateKey: string;      // YYYY-MM-DD (WIB)
   monthKey: string;     // YYYY-MM (WIB)
   yearKey: string;      // YYYY (WIB)
@@ -64,4 +100,14 @@ export interface GeoPositionState {
   accuracyMeters: number;
   timestamp: number;
   locationLabel: string;
+}
+
+export interface BackupSnapshot {
+  version: string;
+  exportedAt: string;
+  schoolName: string;
+  workcode: string;
+  schoolConfig: Omit<SchoolConfig, 'updatedAt'> | null;
+  employees: Array<Omit<EmployeeRecord, 'createdAt' | 'updatedAt'>>;
+  attendance: Array<Omit<AttendanceRecord, 'createdAt'>>;
 }
