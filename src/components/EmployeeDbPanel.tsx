@@ -13,26 +13,33 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   ShieldCheck,
   Trash2,
   Unlock,
   Upload,
+  Users,
   Wand2,
   X,
 } from 'lucide-react';
-import { EmployeeRecord } from '../types/attendance';
+import { EmployeeRecord, UserProfile } from '../types/attendance';
 import { FIREBASE_AUTH_PROVIDERS_URL } from '../lib/firebase';
 import {
   DEFAULT_EMPLOYEE_EMAIL_DOMAIN,
   DEFAULT_WORKCODE,
+  extractUsernameFromEmail,
   generateEmployeeEmail,
+  generateEmployeeIdEmail,
+  generateEmployeeLoginToken,
   generateEmployeePassword,
+  resolveLoginEmail,
 } from '../lib/geoAndSchedule';
 import { employeesToCsv } from '../lib/zipAndFolderExport';
 
 interface EmployeeDbPanelProps {
   employees: EmployeeRecord[];
+  allUsers: UserProfile[];
   isAdmin: boolean;
   defaultWorkcode: string;
   onAddOrUpdateEmployee: (emp: Omit<EmployeeRecord, 'createdAt' | 'updatedAt'>) => Promise<void>;
@@ -46,12 +53,42 @@ interface EmployeeDbPanelProps {
   onProvisionEmployeeAccount: (
     emp: EmployeeRecord,
     targetEmail: string,
-    password: string
+    password: string,
+    tokenOptions?: { loginToken?: string; requireToken?: boolean }
   ) => Promise<{ ok: boolean; email: string; error?: string; code?: string }>;
   onBatchAssignEmailsOnly: (
     updates: Array<{ id: string; email: string }>
   ) => Promise<{ updated: number }>;
   onSendPasswordReset: (email: string) => Promise<{ ok: boolean; error?: string }>;
+  onAdminResetEmployeeCredentials: (
+    emp: EmployeeRecord | null,
+    linkedUser: UserProfile | null,
+    options: {
+      mode: 'update_email_only' | 'reset_username_and_password' | 'update_token_only';
+      newEmailOrUsername: string;
+      newPassword?: string;
+      newLoginToken?: string;
+      requireToken?: boolean;
+      domain?: string;
+    }
+  ) => Promise<{ ok: boolean; email: string; uid?: string; error?: string; code?: string }>;
+}
+
+interface UnifiedEmployeeUserRow {
+  key: string;
+  emp: EmployeeRecord | null;
+  user: UserProfile | null;
+  name: string;
+  nip: string;
+  unit: string;
+  email: string;
+  username: string;
+  uid: string;
+  role: 'admin' | 'staff';
+  statusType: 'email_password' | 'google_registered' | 'unprovisioned';
+  homeLocked: boolean;
+  tokenRequired: boolean;
+  hasTokenHash: boolean;
 }
 
 function parseCsvLines(text: string): string[][] {
@@ -90,6 +127,7 @@ function parseCsvLines(text: string): string[][] {
 
 export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
   employees,
+  allUsers,
   isAdmin,
   defaultWorkcode,
   onAddOrUpdateEmployee,
@@ -100,9 +138,16 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
   onProvisionEmployeeAccount,
   onBatchAssignEmailsOnly,
   onSendPasswordReset,
+  onAdminResetEmployeeCredentials,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [subTab, setSubTab] = useState<'master' | 'users'>('master');
   const [search, setSearch] = useState('');
+  const [userSearch, setUserSearch] = useState('');
+  const [userStatusFilter, setUserStatusFilter] = useState<
+    'all' | 'email_password' | 'google_registered' | 'unprovisioned'
+  >('all');
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [pendingUpload, setPendingUpload] = useState<
     Array<Omit<EmployeeRecord, 'createdAt' | 'updatedAt'>>
   >([]);
@@ -125,6 +170,8 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
   const [addAutoAccount, setAddAutoAccount] = useState(true);
   const [addPassword, setAddPassword] = useState(() => generateEmployeePassword());
   const [showAddPassword, setShowAddPassword] = useState(true);
+  const [addRequireToken, setAddRequireToken] = useState(true);
+  const [addLoginToken, setAddLoginToken] = useState(() => generateEmployeeLoginToken());
 
   // Edit employee modal state (supports both saved DB employees and pending upload rows)
   const [editTarget, setEditTarget] = useState<{
@@ -148,18 +195,23 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
   const [savingEdit, setSavingEdit] = useState(false);
   const [editAccountPassword, setEditAccountPassword] = useState(() => generateEmployeePassword());
   const [showEditPassword, setShowEditPassword] = useState(true);
+  const [editAccountToken, setEditAccountToken] = useState(() => generateEmployeeLoginToken());
+  const [editRequireToken, setEditRequireToken] = useState(true);
   const [provisioningSingle, setProvisioningSingle] = useState(false);
   const [singleCredFeedback, setSingleCredFeedback] = useState<{
     ok: boolean;
     message: string;
     email?: string;
     password?: string;
+    token?: string;
     providerDisabled?: boolean;
   } | null>(null);
 
-  // Batch Email & Password Provisioning Modal
+  // Batch Email, ID & Password + Token Provisioning Modal
   const [showBatchProvisionModal, setShowBatchProvisionModal] = useState(false);
   const [emailDomain, setEmailDomain] = useState(DEFAULT_EMPLOYEE_EMAIL_DOMAIN);
+  const [batchLoginIdFormat, setBatchLoginIdFormat] = useState<'id' | 'name'>('id');
+  const [batchRequireToken, setBatchRequireToken] = useState(true);
   const [batchPasswordMode, setBatchPasswordMode] = useState<'shared' | 'unique'>('shared');
   const [batchSharedPassword, setBatchSharedPassword] = useState(() => generateEmployeePassword());
   const [showBatchPassword, setShowBatchPassword] = useState(true);
@@ -174,20 +226,129 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
       name: string;
       email: string;
       password: string;
+      token: string;
       status: 'Berhasil' | 'Gagal';
       note?: string;
     }>
   >([]);
 
-  const existingEmailsList = useMemo(
-    () => employees.map((e) => e.email).filter(Boolean),
-    [employees]
-  );
+  // Reset ID, Username, Password & Token Modal State
+  const [resetTarget, setResetTarget] = useState<UnifiedEmployeeUserRow | null>(null);
+  const [resetEmailInput, setResetEmailInput] = useState('');
+  const [resetPasswordInput, setResetPasswordInput] = useState(() => generateEmployeePassword());
+  const [resetTokenInput, setResetTokenInput] = useState(() => generateEmployeeLoginToken());
+  const [resetRequireToken, setResetRequireToken] = useState(true);
+  const [showResetPassword, setShowResetPassword] = useState(true);
+  const [resettingUser, setResettingUser] = useState(false);
+  const [resetFeedback, setResetFeedback] = useState<{
+    ok: boolean;
+    message: string;
+    email?: string;
+    username?: string;
+    password?: string;
+    token?: string;
+    tokenRequired?: boolean;
+    providerDisabled?: boolean;
+  } | null>(null);
+
+  const existingEmailsList = useMemo(() => {
+    const combined = new Set<string>();
+    for (const e of employees) {
+      if (e.email) combined.add(e.email.toLowerCase());
+    }
+    for (const u of allUsers) {
+      if (u.email) combined.add(u.email.toLowerCase());
+    }
+    return Array.from(combined);
+  }, [employees, allUsers]);
 
   const unprovisionedEmployees = useMemo(
     () => employees.filter((e) => !e.accountProvisioned),
     [employees]
   );
+
+  const unifiedUsers = useMemo<UnifiedEmployeeUserRow[]>(() => {
+    const matchedUserUids = new Set<string>();
+    const rows: UnifiedEmployeeUserRow[] = [];
+
+    for (const emp of employees) {
+      const matchedUser =
+        allUsers.find((u) => emp.authUid && u.uid === emp.authUid) ||
+        allUsers.find(
+          (u) => emp.email && u.email && u.email.toLowerCase() === emp.email.toLowerCase()
+        ) ||
+        allUsers.find((u) => emp.nip && u.nip && u.nip === emp.nip) ||
+        null;
+
+      if (matchedUser) {
+        matchedUserUids.add(matchedUser.uid);
+      }
+
+      const activeEmail = emp.email || matchedUser?.email || '';
+      const statusType: UnifiedEmployeeUserRow['statusType'] = emp.accountProvisioned
+        ? 'email_password'
+        : matchedUser
+        ? 'google_registered'
+        : 'unprovisioned';
+
+      rows.push({
+        key: `emp_${emp.id}`,
+        emp,
+        user: matchedUser,
+        name: emp.name || matchedUser?.name || '-',
+        nip: emp.nip || matchedUser?.nip || '-',
+        unit: emp.jabatan || matchedUser?.unit || '-',
+        email: activeEmail,
+        username: extractUsernameFromEmail(activeEmail),
+        uid: emp.authUid || matchedUser?.uid || '',
+        role: matchedUser?.role || 'staff',
+        statusType,
+        homeLocked: Boolean(matchedUser?.homeLocked ?? emp.homeLocked),
+        tokenRequired: Boolean(emp.tokenRequired),
+        hasTokenHash: Boolean(emp.loginTokenHash),
+      });
+    }
+
+    for (const u of allUsers) {
+      if (matchedUserUids.has(u.uid)) continue;
+      rows.push({
+        key: `user_${u.uid}`,
+        emp: null,
+        user: u,
+        name: u.name || '-',
+        nip: u.nip || '-',
+        unit: u.unit || '-',
+        email: u.email || '',
+        username: extractUsernameFromEmail(u.email || ''),
+        uid: u.uid,
+        role: u.role,
+        statusType: 'google_registered',
+        homeLocked: Boolean(u.homeLocked),
+        tokenRequired: false,
+        hasTokenHash: false,
+      });
+    }
+
+    rows.sort((a, b) => a.name.localeCompare(b.name));
+    return rows;
+  }, [employees, allUsers]);
+
+  const filteredUnifiedUsers = useMemo(() => {
+    const q = userSearch.trim().toLowerCase();
+    return unifiedUsers.filter((row) => {
+      if (userStatusFilter !== 'all' && row.statusType !== userStatusFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        row.name.toLowerCase().includes(q) ||
+        row.nip.toLowerCase().includes(q) ||
+        row.username.toLowerCase().includes(q) ||
+        row.email.toLowerCase().includes(q) ||
+        row.uid.toLowerCase().includes(q)
+      );
+    });
+  }, [unifiedUsers, userSearch, userStatusFilter]);
 
   const filteredEmployees = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -383,7 +544,7 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
     const finalEmail =
       email.trim() ||
       (addAutoAccount
-        ? generateEmployeeEmail(name.trim(), cleanNip, existingEmailsList, emailDomain)
+        ? generateEmployeeIdEmail(cleanNip, existingEmailsList, emailDomain)
         : '');
 
     const empPayload: EmployeeRecord = {
@@ -405,9 +566,15 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
 
     let extraMsg = '';
     if (addAutoAccount && finalEmail && addPassword.length >= 6) {
-      const provRes = await onProvisionEmployeeAccount(empPayload, finalEmail, addPassword);
+      const tokenToSet = addRequireToken ? addLoginToken.trim().toUpperCase() : '';
+      const provRes = await onProvisionEmployeeAccount(empPayload, finalEmail, addPassword, {
+        loginToken: tokenToSet,
+        requireToken: Boolean(addRequireToken && tokenToSet.length >= 4),
+      });
       if (provRes.ok) {
-        extraMsg = ` Akun masuk dibuat: ${provRes.email} (Password: ${addPassword})`;
+        extraMsg = ` Akun masuk dibuat — ID/Login: ${extractUsernameFromEmail(provRes.email)} (${provRes.email}) · Password: ${addPassword}${
+          addRequireToken && tokenToSet ? ` · Token: ${tokenToSet}` : ''
+        }`;
       } else {
         extraMsg = ` Catatan akun login: ${provRes.error}`;
       }
@@ -423,6 +590,7 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
     setHomeLng('');
     setHomeLocked(false);
     setAddPassword(generateEmployeePassword());
+    setAddLoginToken(generateEmployeeLoginToken());
     setShowAddForm(false);
     setFeedback(`Pegawai ${empPayload.name} berhasil disimpan dan diamankan.${extraMsg}`);
   };
@@ -450,6 +618,8 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
     setEditHomeLocked(Boolean(emp.homeLocked));
     setEditIsSecured(Boolean(emp.isSecured));
     setEditAccountPassword(generateEmployeePassword());
+    setEditAccountToken(generateEmployeeLoginToken());
+    setEditRequireToken(Boolean(emp.tokenRequired ?? true));
     setSingleCredFeedback(null);
   };
 
@@ -512,7 +682,7 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
 
     const targetEmail =
       editEmail.trim() ||
-      generateEmployeeEmail(editName || existingEmp.name, editNip || existingEmp.nip, existingEmailsList, emailDomain);
+      generateEmployeeIdEmail(editNip || existingEmp.nip, existingEmailsList, emailDomain);
     if (!editEmail.trim()) {
       setEditEmail(targetEmail);
     }
@@ -521,6 +691,15 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
       setSingleCredFeedback({
         ok: false,
         message: 'Password minimal 6 karakter.',
+      });
+      return;
+    }
+
+    const tokenVal = editAccountToken.trim().toUpperCase();
+    if (editRequireToken && tokenVal.length < 4) {
+      setSingleCredFeedback({
+        ok: false,
+        message: 'Token masuk minimal 4 karakter saat mode Wajib Token aktif.',
       });
       return;
     }
@@ -539,7 +718,10 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
         homeLng: parseFloat(editHomeLng) || 0,
         homeLocked: editHomeLocked,
       };
-      const res = await onProvisionEmployeeAccount(mergedEmp, targetEmail, editAccountPassword);
+      const res = await onProvisionEmployeeAccount(mergedEmp, targetEmail, editAccountPassword, {
+        loginToken: editRequireToken ? tokenVal : '',
+        requireToken: editRequireToken,
+      });
       if (res.ok) {
         setEditTarget((prev) =>
           prev ? { ...prev, accountProvisioned: true } : prev
@@ -549,6 +731,7 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
           message: 'Akun masuk presensi berhasil dibuat oleh Admin.',
           email: res.email,
           password: editAccountPassword,
+          token: editRequireToken ? tokenVal : undefined,
         });
       } else {
         setSingleCredFeedback({
@@ -571,7 +754,7 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
     );
     if (missingEmailEmployees.length === 0) {
       setBatchEmailOnlyMsg(
-        'Semua pegawai di database sudah memiliki alamat email. Tidak ada yang perlu ditambahkan.'
+        'Semua pegawai di database sudah memiliki ID/email login. Tidak ada yang perlu ditambahkan.'
       );
       return;
     }
@@ -581,18 +764,16 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
     try {
       const usedEmails = new Set<string>(existingEmailsList.map((e) => e.toLowerCase()));
       const updates = missingEmailEmployees.map((emp) => {
-        const assignedEmail = generateEmployeeEmail(
-          emp.name,
-          emp.nip,
-          usedEmails,
-          emailDomain
-        );
+        const assignedEmail =
+          batchLoginIdFormat === 'id'
+            ? generateEmployeeIdEmail(emp.nip, usedEmails, emailDomain)
+            : generateEmployeeEmail(emp.name, emp.nip, usedEmails, emailDomain);
         usedEmails.add(assignedEmail);
         return { id: emp.id, email: assignedEmail };
       });
       const res = await onBatchAssignEmailsOnly(updates);
       setBatchEmailOnlyMsg(
-        `${res.updated} alamat email otomatis (@${emailDomain.replace(/^@/, '') || DEFAULT_EMPLOYEE_EMAIL_DOMAIN}) berhasil disimpan ke database pegawai.`
+        `${res.updated} ID/email login otomatis (@${emailDomain.replace(/^@/, '') || DEFAULT_EMPLOYEE_EMAIL_DOMAIN}) berhasil disimpan ke database pegawai.`
       );
     } finally {
       setAssigningEmailsOnly(false);
@@ -618,6 +799,7 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
       name: string;
       email: string;
       password: string;
+      token: string;
       status: 'Berhasil' | 'Gagal';
       note?: string;
     }> = [];
@@ -627,18 +809,25 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
       const assignedEmail =
         emp.email && emp.email.includes('@')
           ? emp.email.trim().toLowerCase()
+          : batchLoginIdFormat === 'id'
+          ? generateEmployeeIdEmail(emp.nip, usedEmails, emailDomain)
           : generateEmployeeEmail(emp.name, emp.nip, usedEmails, emailDomain);
       usedEmails.add(assignedEmail);
 
       const pwd =
         batchPasswordMode === 'shared' ? batchSharedPassword : generateEmployeePassword();
+      const empToken = batchRequireToken ? generateEmployeeLoginToken() : '';
 
-      const res = await onProvisionEmployeeAccount(emp, assignedEmail, pwd);
+      const res = await onProvisionEmployeeAccount(emp, assignedEmail, pwd, {
+        loginToken: empToken,
+        requireToken: batchRequireToken,
+      });
       results.push({
         nip: emp.nip,
         name: emp.name,
         email: res.email,
         password: pwd,
+        token: empToken || '-',
         status: res.ok ? 'Berhasil' : 'Gagal',
         note: res.error,
       });
@@ -658,13 +847,189 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
     setBatchProvisioning(false);
   };
 
+  const openResetModal = (row: UnifiedEmployeeUserRow) => {
+    setResetTarget(row);
+    setResetEmailInput(
+      row.email || generateEmployeeIdEmail(row.nip, existingEmailsList, emailDomain)
+    );
+    setResetPasswordInput(generateEmployeePassword());
+    setResetTokenInput(generateEmployeeLoginToken());
+    setResetRequireToken(row.emp ? Boolean(row.emp.tokenRequired ?? true) : true);
+    setResetFeedback(null);
+  };
+
+  const handleCopyText = async (text: string, key: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      setTimeout(() => setCopiedKey(null), 2000);
+    } catch {
+      // Fallback ignored if clipboard blocked
+    }
+  };
+
+  const handleGenerateResetUsername = (format: 'id' | 'name' = 'id') => {
+    if (!resetTarget) return;
+    const excludeSet = new Set(existingEmailsList);
+    if (resetTarget.email) {
+      excludeSet.add(resetTarget.email.toLowerCase());
+    }
+    const candidate =
+      format === 'id'
+        ? generateEmployeeIdEmail(
+            resetTarget.nip && resetTarget.nip !== '-' ? resetTarget.nip : String(Date.now()),
+            excludeSet,
+            emailDomain
+          )
+        : generateEmployeeEmail(
+            resetTarget.name || 'pegawai',
+            resetTarget.nip || String(Date.now()),
+            excludeSet,
+            emailDomain
+          );
+    setResetEmailInput(candidate);
+  };
+
+  const handleExecuteReset = async (
+    mode: 'update_email_only' | 'reset_username_and_password' | 'update_token_only'
+  ) => {
+    if (!resetTarget || !isAdmin) return;
+    const resolvedEmail = resolveLoginEmail(resetEmailInput, emailDomain);
+    if (mode !== 'update_token_only' && (!resolvedEmail || !resolvedEmail.includes('@'))) {
+      setResetFeedback({
+        ok: false,
+        message: 'Masukkan ID pegawai, username, atau alamat email yang valid terlebih dahulu.',
+      });
+      return;
+    }
+    if (mode === 'reset_username_and_password' && resetPasswordInput.length < 6) {
+      setResetFeedback({
+        ok: false,
+        message: 'Password baru minimal 6 karakter.',
+      });
+      return;
+    }
+    const cleanToken = resetTokenInput.trim().toUpperCase();
+    if (resetRequireToken && cleanToken.length < 4 && mode === 'update_token_only') {
+      setResetFeedback({
+        ok: false,
+        message: 'Token masuk minimal 4 karakter jika mode Wajib Token diaktifkan.',
+      });
+      return;
+    }
+
+    setResettingUser(true);
+    setResetFeedback(null);
+    try {
+      const res = await onAdminResetEmployeeCredentials(resetTarget.emp, resetTarget.user, {
+        mode,
+        newEmailOrUsername: resetEmailInput,
+        newPassword: resetPasswordInput,
+        newLoginToken: resetRequireToken ? cleanToken : '',
+        requireToken: resetRequireToken,
+        domain: emailDomain,
+      });
+
+      if (res.ok) {
+        const nextUsername = extractUsernameFromEmail(res.email);
+        const tokenSaved = Boolean(resetRequireToken && cleanToken.length >= 4);
+        setResetTarget((prev) =>
+          prev
+            ? {
+                ...prev,
+                email: res.email || prev.email,
+                username: res.email ? nextUsername : prev.username,
+                uid: res.uid || prev.uid,
+                statusType:
+                  mode === 'reset_username_and_password' ? 'email_password' : prev.statusType,
+                tokenRequired: resetRequireToken,
+                hasTokenHash: tokenSaved ? true : resetRequireToken ? prev.hasTokenHash : false,
+              }
+            : prev
+        );
+        if (mode === 'update_token_only') {
+          setResetFeedback({
+            ok: true,
+            message: resetRequireToken
+              ? 'Token masuk pegawai berhasil diperbarui (tersimpan aman sebagai hash SHA-256). Bagikan token berikut kepada pegawai.'
+              : 'Kewajiban token masuk untuk pegawai ini berhasil dinonaktifkan.',
+            email: res.email,
+            username: nextUsername,
+            token: tokenSaved ? cleanToken : undefined,
+            tokenRequired: resetRequireToken,
+          });
+        } else if (mode === 'reset_username_and_password') {
+          setResetFeedback({
+            ok: true,
+            message:
+              'ID/username, password baru, dan token masuk berhasil direset oleh Admin. Bagikan kredensial berikut kepada pegawai.',
+            email: res.email,
+            username: nextUsername,
+            password: resetPasswordInput,
+            token: tokenSaved ? cleanToken : undefined,
+            tokenRequired: resetRequireToken,
+          });
+        } else {
+          setResetFeedback({
+            ok: true,
+            message: 'ID / username / email login pegawai berhasil diperbarui di database.',
+            email: res.email,
+            username: nextUsername,
+            token: tokenSaved ? cleanToken : undefined,
+            tokenRequired: resetRequireToken,
+          });
+        }
+      } else {
+        setResetFeedback({
+          ok: false,
+          message: res.error || 'Gagal mereset akun pegawai.',
+          providerDisabled:
+            res.code === 'auth/operation-not-allowed' ||
+            Boolean(res.error?.includes('Sign-in method')),
+        });
+      }
+    } finally {
+      setResettingUser(false);
+    }
+  };
+
+  const handleSendResetEmailFromModal = async () => {
+    if (!resetTarget) return;
+    const targetEmail = resolveLoginEmail(resetEmailInput || resetTarget.email, emailDomain);
+    if (!targetEmail || !targetEmail.includes('@')) {
+      setResetFeedback({
+        ok: false,
+        message: 'Pegawai belum memiliki alamat email valid untuk dikirimi tautan reset.',
+      });
+      return;
+    }
+    setResettingUser(true);
+    setResetFeedback(null);
+    try {
+      const res = await onSendPasswordReset(targetEmail);
+      setResetFeedback(
+        res.ok
+          ? {
+              ok: true,
+              message: `Tautan reset password resmi berhasil dikirim ke email ${targetEmail}.`,
+            }
+          : {
+              ok: false,
+              message: res.error || 'Gagal mengirim email reset password.',
+            }
+      );
+    } finally {
+      setResettingUser(false);
+    }
+  };
+
   const handleDownloadProvisionedCsv = () => {
     if (provisionedResults.length === 0) return;
-    const header = ['NIP', 'Nama', 'Email Login', 'Password Awal', 'Status', 'Catatan'];
+    const header = ['NIP / ID', 'Nama', 'Email Login', 'Password Awal', 'Token Masuk', 'Status', 'Catatan'];
     const lines = [
       header.join(','),
       ...provisionedResults.map((r) =>
-        [r.nip, r.name, r.email, r.password, r.status, r.note || '']
+        [r.nip, r.name, r.email, r.password, r.token, r.status, r.note || '']
           .map((v) => `"${String(v).replace(/"/g, '""')}"`)
           .join(',')
       ),
@@ -752,7 +1117,7 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
               >
                 <KeyRound className="w-3.5 h-3.5" />
-                <span>Buat Email &amp; Password Login</span>
+                <span>Buat ID, Password &amp; Token Login</span>
               </button>
             )}
             {employees.length > 0 && securedCount < employees.length && (
@@ -775,6 +1140,35 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
           onChange={handleFileImport}
           className="hidden"
         />
+
+        <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
+          <button
+            type="button"
+            onClick={() => setSubTab('master')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+              subTab === 'master'
+                ? 'bg-slate-900 text-white'
+                : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+            }`}
+          >
+            <ShieldCheck className="w-3.5 h-3.5" />
+            <span className="tabular-nums">Master Data Pegawai ({employees.length})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('users')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+              subTab === 'users'
+                ? 'bg-blue-700 text-white'
+                : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+            }`}
+          >
+            <Users className="w-3.5 h-3.5" />
+            <span className="tabular-nums">
+              User Pegawai &amp; Reset Akun ({unifiedUsers.length})
+            </span>
+          </button>
+        </div>
 
         {feedback && (
           <div className="px-3.5 py-2.5 rounded-lg bg-blue-50 border border-blue-200 text-xs text-blue-900">
@@ -918,28 +1312,32 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
               />
             </div>
             <div>
-              <label className="block font-medium text-slate-700 mb-1">Email Login / Sekolah</label>
+              <label className="block font-medium text-slate-700 mb-1">ID / Email Login</label>
               <div className="flex gap-1.5">
                 <input
                   type="email"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   maxLength={160}
-                  placeholder="otomatis@sman9sby.sch.id"
-                  className="w-full px-3 py-1.5 bg-white border border-slate-200 rounded-lg"
+                  placeholder="nip@sman9sby.sch.id"
+                  className="w-full px-3 py-1.5 bg-white border border-slate-200 rounded-lg font-mono"
                 />
                 <button
                   type="button"
                   onClick={() =>
                     setEmail(
-                      generateEmployeeEmail(name || 'pegawai', nip || String(Date.now()), existingEmailsList, emailDomain)
+                      generateEmployeeIdEmail(
+                        nip || String(Date.now()),
+                        existingEmailsList,
+                        emailDomain
+                      )
                     )
                   }
-                  title="Generate Email Otomatis"
+                  title="Generate ID Pegawai Otomatis"
                   className="inline-flex items-center gap-1 px-2.5 py-1.5 font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg whitespace-nowrap shrink-0"
                 >
                   <Wand2 className="w-3.5 h-3.5" />
-                  <span>Otomatis</span>
+                  <span>Pakai ID</span>
                 </button>
               </div>
             </div>
@@ -996,7 +1394,7 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
                 <span>Kunci Titik WFH</span>
               </label>
             </div>
-            <div className="sm:col-span-3 pt-2 border-t border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="sm:col-span-3 pt-2 border-t border-slate-200 flex flex-col gap-3">
               <div className="flex flex-wrap items-center gap-3">
                 <label className="inline-flex items-center gap-1.5 font-medium text-slate-800">
                   <input
@@ -1005,40 +1403,72 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
                     onChange={(e) => setAddAutoAccount(e.target.checked)}
                     className="rounded border-slate-300"
                   />
-                  <span>Langsung buat akun masuk presensi &amp; set password</span>
+                  <span>Langsung buat akun masuk (ID, Password &amp; Token)</span>
                 </label>
                 {addAutoAccount && (
-                  <div className="inline-flex items-center gap-1.5">
-                    <div className="relative">
-                      <input
-                        type={showAddPassword ? 'text' : 'password'}
-                        value={addPassword}
-                        onChange={(e) => setAddPassword(e.target.value)}
-                        minLength={6}
-                        placeholder="Password min. 6 karakter"
-                        className="pl-2.5 pr-7 py-1 bg-white border border-slate-200 rounded-lg font-mono text-xs w-44"
-                      />
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="inline-flex items-center gap-1.5">
+                      <div className="relative">
+                        <input
+                          type={showAddPassword ? 'text' : 'password'}
+                          value={addPassword}
+                          onChange={(e) => setAddPassword(e.target.value)}
+                          minLength={6}
+                          placeholder="Password min. 6 karakter"
+                          className="pl-2.5 pr-7 py-1 bg-white border border-slate-200 rounded-lg font-mono text-xs w-40"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowAddPassword((v) => !v)}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
+                          aria-label="Lihat password"
+                        >
+                          {showAddPassword ? (
+                            <EyeOff className="w-3 h-3" />
+                          ) : (
+                            <Eye className="w-3 h-3" />
+                          )}
+                        </button>
+                      </div>
                       <button
                         type="button"
-                        onClick={() => setShowAddPassword((v) => !v)}
-                        className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
-                        aria-label="Lihat password"
+                        onClick={() => setAddPassword(generateEmployeePassword())}
+                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-700 bg-slate-200/70 hover:bg-slate-200 rounded-lg whitespace-nowrap shrink-0"
                       >
-                        {showAddPassword ? (
-                          <EyeOff className="w-3 h-3" />
-                        ) : (
-                          <Eye className="w-3 h-3" />
-                        )}
+                        <RefreshCw className="w-3 h-3" />
+                        <span>Acak Pass</span>
                       </button>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => setAddPassword(generateEmployeePassword())}
-                      className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-700 bg-slate-200/70 hover:bg-slate-200 rounded-lg whitespace-nowrap shrink-0"
-                    >
-                      <RefreshCw className="w-3 h-3" />
-                      <span>Acak</span>
-                    </button>
+
+                    <label className="inline-flex items-center gap-1.5 text-slate-700">
+                      <input
+                        type="checkbox"
+                        checked={addRequireToken}
+                        onChange={(e) => setAddRequireToken(e.target.checked)}
+                        className="rounded border-slate-300"
+                      />
+                      <span>Wajib Token:</span>
+                    </label>
+
+                    {addRequireToken && (
+                      <div className="inline-flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={addLoginToken}
+                          onChange={(e) => setAddLoginToken(e.target.value.toUpperCase())}
+                          placeholder="S9-XXXX-XXXX"
+                          className="px-2.5 py-1 bg-white border border-slate-200 rounded-lg font-mono uppercase text-xs w-36"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setAddLoginToken(generateEmployeeLoginToken())}
+                          className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg whitespace-nowrap shrink-0"
+                        >
+                          <RefreshCw className="w-3 h-3" />
+                          <span>Acak Token</span>
+                        </button>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -1063,7 +1493,202 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
         )}
       </div>
 
+      {/* Directory View Switch: Master Pegawai OR User Pegawai & Reset Akun */}
+      {subTab === 'users' && (
+        <div className="space-y-4">
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+            <div className="bg-white border border-slate-200 rounded-xl p-4">
+              <p className="text-slate-500">Total User Pegawai</p>
+              <p className="text-xl font-bold text-slate-900 font-mono tabular-nums mt-1">
+                {unifiedUsers.length}
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-4">
+              <p className="text-slate-500">Akun Email &amp; Password</p>
+              <p className="text-xl font-bold text-emerald-700 font-mono tabular-nums mt-1">
+                {unifiedUsers.filter((u) => u.statusType === 'email_password').length}
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-4">
+              <p className="text-slate-500">Terdaftar via Google</p>
+              <p className="text-xl font-bold text-blue-700 font-mono tabular-nums mt-1">
+                {unifiedUsers.filter((u) => u.statusType === 'google_registered').length}
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-4">
+              <p className="text-slate-500">Belum Aktivasi Login</p>
+              <p className="text-xl font-bold text-amber-700 font-mono tabular-nums mt-1">
+                {unifiedUsers.filter((u) => u.statusType === 'unprovisioned').length}
+              </p>
+            </div>
+          </div>
+
+          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2.5 flex-1">
+                <div className="relative min-w-[240px] flex-1 max-w-sm">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={userSearch}
+                    onChange={(e) => setUserSearch(e.target.value)}
+                    placeholder="Cari nama, NIP, username, email, atau UID..."
+                    className="w-full pl-8 pr-3 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg"
+                  />
+                </div>
+                <select
+                  value={userStatusFilter}
+                  onChange={(e) =>
+                    setUserStatusFilter(
+                      e.target.value as
+                        | 'all'
+                        | 'email_password'
+                        | 'google_registered'
+                        | 'unprovisioned'
+                    )
+                  }
+                  className="px-3 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-700"
+                >
+                  <option value="all">Semua Status Akun</option>
+                  <option value="email_password">Email &amp; Password Aktif</option>
+                  <option value="google_registered">Login Google (/users)</option>
+                  <option value="unprovisioned">Belum Aktivasi</option>
+                </select>
+              </div>
+              <p className="text-[11px] text-slate-500">
+                Pegawai dapat masuk memakai <strong>ID Pegawai (NIP)</strong>,{' '}
+                <strong>Username</strong>, atau <strong>Email</strong> lengkap beserta Password &amp;
+                Token Masuk.
+              </p>
+            </div>
+
+            {filteredUnifiedUsers.length === 0 ? (
+              <div className="p-10 text-center text-xs text-slate-500">
+                Tidak ditemukan user pegawai yang sesuai filter pencarian.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold text-slate-600">
+                      <th className="py-2.5 px-4">Pegawai &amp; ID (NIP)</th>
+                      <th className="py-2.5 px-4">ID Login / Username &amp; Email</th>
+                      <th className="py-2.5 px-4">Status Akun &amp; Token</th>
+                      <th className="py-2.5 px-4">Titik WFH</th>
+                      <th className="py-2.5 px-4 text-right">Reset &amp; Aksi Admin</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 text-xs">
+                    {filteredUnifiedUsers.map((row) => (
+                      <tr key={row.key} className="hover:bg-slate-50/70">
+                        <td className="py-2.5 px-4">
+                          <p className="font-medium text-slate-900">
+                            {row.name}
+                            {row.role === 'admin' && (
+                              <span className="ml-2 text-[11px] font-semibold text-blue-700">
+                                (Admin)
+                              </span>
+                            )}
+                          </p>
+                          <p className="text-slate-500 font-mono tabular-nums text-[11px]">
+                            ID/NIP: {row.nip} · {row.unit}
+                          </p>
+                        </td>
+                        <td className="py-2.5 px-4">
+                          {row.email ? (
+                            <div className="space-y-0.5">
+                              <div className="flex items-center gap-2">
+                                <span className="font-mono font-semibold text-slate-900">
+                                  {row.username}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handleCopyText(
+                                      `ID / Username: ${row.username}\nEmail: ${row.email}`,
+                                      row.key
+                                    )
+                                  }
+                                  className="inline-flex items-center gap-1 text-[11px] text-blue-700 hover:underline whitespace-nowrap shrink-0"
+                                >
+                                  <Copy className="w-3 h-3" />
+                                  <span>
+                                    {copiedKey === row.key ? 'Tersalin' : 'Salin'}
+                                  </span>
+                                </button>
+                              </div>
+                              <p className="font-mono text-[11px] text-slate-500">{row.email}</p>
+                            </div>
+                          ) : (
+                            <span className="text-amber-700 font-medium">
+                              Belum ada ID/email login
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-4 whitespace-nowrap">
+                          {row.statusType === 'email_password' && (
+                            <p className="font-medium text-emerald-700">
+                              ID &amp; Password Aktif
+                            </p>
+                          )}
+                          {row.statusType === 'google_registered' && (
+                            <p className="font-medium text-blue-700">
+                              Akun Google Terdaftar
+                            </p>
+                          )}
+                          {row.statusType === 'unprovisioned' && (
+                            <p className="font-medium text-amber-700">Belum Aktivasi Login</p>
+                          )}
+                          <p
+                            className={`text-[11px] font-medium ${
+                              row.tokenRequired && row.hasTokenHash
+                                ? 'text-blue-700'
+                                : 'text-slate-400'
+                            }`}
+                          >
+                            {row.tokenRequired && row.hasTokenHash
+                              ? 'Wajib Token Masuk Aktif'
+                              : 'Tanpa Token Masuk'}
+                          </p>
+                          <p className="text-[11px] font-mono text-slate-400">
+                            {row.uid ? `UID: ${row.uid.slice(0, 12)}…` : 'UID belum terbuat'}
+                          </p>
+                        </td>
+                        <td className="py-2.5 px-4 whitespace-nowrap">
+                          {row.homeLocked ? (
+                            <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
+                              <Lock className="w-3 h-3" />
+                              <span>Terkunci</span>
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 text-slate-500">
+                              <Unlock className="w-3 h-3" />
+                              <span>Belum Dikunci</span>
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={() => openResetModal(row)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            <span>Reset ID / Pass / Token</span>
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Employee Directory Table */}
+      {subTab === 'master' && (
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
           <div className="relative min-w-[240px]">
@@ -1180,6 +1805,7 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
           </div>
         )}
       </div>
+      )}
 
       {editTarget && (
         <div
@@ -1260,7 +1886,7 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
                 </div>
                 <div>
                   <label className="block font-medium text-slate-700 mb-1">
-                    Email Presensi / Google
+                    Email Presensi / ID Login
                   </label>
                   <div className="flex gap-1.5">
                     <input
@@ -1268,14 +1894,13 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
                       value={editEmail}
                       onChange={(e) => setEditEmail(e.target.value)}
                       maxLength={160}
-                      className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg"
+                      className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
                     />
                     <button
                       type="button"
                       onClick={() =>
                         setEditEmail(
-                          generateEmployeeEmail(
-                            editName || 'pegawai',
+                          generateEmployeeIdEmail(
                             editNip || String(Date.now()),
                             existingEmailsList,
                             emailDomain
@@ -1285,7 +1910,7 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
                       className="inline-flex items-center gap-1 px-2.5 py-2 font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg whitespace-nowrap shrink-0"
                     >
                       <Wand2 className="w-3.5 h-3.5" />
-                      <span>Otomatis</span>
+                      <span>Pakai ID</span>
                     </button>
                   </div>
                 </div>
@@ -1357,7 +1982,7 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-semibold text-slate-900 inline-flex items-center gap-1.5">
                       <KeyRound className="w-3.5 h-3.5 text-blue-700" />
-                      Akun Masuk Presensi (Email &amp; Password dari Admin)
+                      Akun Masuk Presensi (ID, Password &amp; Token dari Admin)
                     </span>
                     <span
                       className={`text-[11px] font-medium ${
@@ -1396,7 +2021,7 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
                       className="inline-flex items-center justify-center gap-1 px-3 py-1.5 font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg whitespace-nowrap shrink-0"
                     >
                       <RefreshCw className="w-3.5 h-3.5" />
-                      <span>Acak</span>
+                      <span>Acak Pass</span>
                     </button>
                     <button
                       type="button"
@@ -1410,7 +2035,7 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
                           ? 'Memproses...'
                           : editTarget.accountProvisioned
                           ? 'Buat Akun Baru'
-                          : 'Buat Akun & Set Password'}
+                          : 'Buat Akun & Token'}
                       </span>
                     </button>
                     {editTarget.accountProvisioned && editEmail && (
@@ -1431,6 +2056,37 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
                       >
                         Reset via Email
                       </button>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <label className="inline-flex items-center gap-1.5 text-slate-700">
+                      <input
+                        type="checkbox"
+                        checked={editRequireToken}
+                        onChange={(e) => setEditRequireToken(e.target.checked)}
+                        className="rounded border-slate-300"
+                      />
+                      <span>Wajibkan Token Masuk saat login</span>
+                    </label>
+                    {editRequireToken && (
+                      <div className="flex items-center gap-1.5 flex-1 min-w-[200px]">
+                        <input
+                          type="text"
+                          value={editAccountToken}
+                          onChange={(e) => setEditAccountToken(e.target.value.toUpperCase())}
+                          placeholder="S9-XXXX-XXXX"
+                          className="flex-1 px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg font-mono uppercase"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setEditAccountToken(generateEmployeeLoginToken())}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg whitespace-nowrap shrink-0"
+                        >
+                          <RefreshCw className="w-3 h-3" />
+                          <span>Acak Token</span>
+                        </button>
+                      </div>
                     )}
                   </div>
 
@@ -1455,7 +2111,7 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
                               Klik <strong>Email/Password</strong>, nyalakan sakelar <strong>Enable</strong>,
                               lalu klik <strong>Save</strong>.
                             </li>
-                            <li>Kembali ke aplikasi ini dan klik ulang Buat Akun &amp; Set Password.</li>
+                            <li>Kembali ke aplikasi ini dan klik ulang Buat Akun &amp; Token.</li>
                           </ol>
                           <a
                             href={FIREBASE_AUTH_PROVIDERS_URL}
@@ -1471,14 +2127,21 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
                       {singleCredFeedback.ok && singleCredFeedback.email && singleCredFeedback.password && (
                         <div className="flex flex-wrap items-center justify-between gap-2 pt-1 font-mono">
                           <span>
-                            Email: <strong>{singleCredFeedback.email}</strong> · Pass:{' '}
+                            ID/Login: <strong>{extractUsernameFromEmail(singleCredFeedback.email)}</strong> ({singleCredFeedback.email}) · Pass:{' '}
                             <strong>{singleCredFeedback.password}</strong>
+                            {singleCredFeedback.token ? (
+                              <>
+                                {' '}· Token: <strong>{singleCredFeedback.token}</strong>
+                              </>
+                            ) : null}
                           </span>
                           <button
                             type="button"
                             onClick={() =>
                               void navigator.clipboard.writeText(
-                                `Email: ${singleCredFeedback.email}\nPassword: ${singleCredFeedback.password}`
+                                `ID Login: ${extractUsernameFromEmail(singleCredFeedback.email || '')}\nEmail: ${singleCredFeedback.email}\nPassword: ${singleCredFeedback.password}${
+                                  singleCredFeedback.token ? `\nToken Masuk: ${singleCredFeedback.token}` : ''
+                                }`
                               )
                             }
                             className="inline-flex items-center gap-1 px-2 py-0.5 bg-white border border-emerald-300 rounded text-emerald-800 hover:bg-emerald-100"
@@ -1536,11 +2199,11 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
             <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-4">
               <div>
                 <h3 className="text-sm font-semibold text-slate-900">
-                  Buat Email Otomatis &amp; Set Password Pegawai
+                  Buat ID Pegawai, Password &amp; Token Masuk
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Buatkan email sekolah otomatis dan atur password masuk presensi bagi pegawai yang
-                  belum memiliki akun aktif ({unprovisionedEmployees.length} pegawai).
+                  Buatkan ID login berbasis NIP/nama, password awal, dan token masuk unik bagi
+                  pegawai yang belum memiliki akun aktif ({unprovisionedEmployees.length} pegawai).
                 </p>
               </div>
               <button
@@ -1555,10 +2218,25 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
             </div>
 
             <div className="p-5 space-y-4 text-xs overflow-y-auto">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
                 <div>
                   <label className="block font-medium text-slate-700 mb-1">
-                    Domain Email Otomatis
+                    Format ID Masuk
+                  </label>
+                  <select
+                    value={batchLoginIdFormat}
+                    onChange={(e) =>
+                      setBatchLoginIdFormat(e.target.value as 'id' | 'name')
+                    }
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg"
+                  >
+                    <option value="id">ID Pegawai / NIP (Rekomendasi)</option>
+                    <option value="name">Username Nama Pegawai</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-700 mb-1">
+                    Domain Email Sistem
                   </label>
                   <input
                     type="text"
@@ -1577,11 +2255,23 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
                     }
                     className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg"
                   >
-                    <option value="shared">1 Password Awal yang Sama (Set Admin)</option>
+                    <option value="shared">1 Password Awal yang Sama</option>
                     <option value="unique">Password Acak Unik per Pegawai</option>
                   </select>
                 </div>
               </div>
+
+              <label className="inline-flex items-center gap-2 text-slate-800 font-medium">
+                <input
+                  type="checkbox"
+                  checked={batchRequireToken}
+                  onChange={(e) => setBatchRequireToken(e.target.checked)}
+                  className="rounded border-slate-300"
+                />
+                <span>
+                  Wajibkan Token Masuk Pegawai unik per orang (format S9-XXXX-XXXX) saat login
+                </span>
+              </label>
 
               {batchPasswordMode === 'shared' && (
                 <div>
@@ -1706,8 +2396,9 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
                       <thead>
                         <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
                           <th className="py-1.5 px-3">Nama</th>
-                          <th className="py-1.5 px-3">Email Login</th>
+                          <th className="py-1.5 px-3">ID / Email Login</th>
                           <th className="py-1.5 px-3">Password</th>
+                          <th className="py-1.5 px-3">Token Masuk</th>
                           <th className="py-1.5 px-3">Status</th>
                         </tr>
                       </thead>
@@ -1715,8 +2406,16 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
                         {provisionedResults.map((r, i) => (
                           <tr key={`${r.nip}_${i}`}>
                             <td className="py-1.5 px-3 font-medium text-slate-900">{r.name}</td>
-                            <td className="py-1.5 px-3 font-mono text-slate-700">{r.email}</td>
+                            <td className="py-1.5 px-3 font-mono text-slate-700">
+                              <span className="font-semibold text-slate-900">
+                                {extractUsernameFromEmail(r.email)}
+                              </span>
+                              <span className="block text-[10px] text-slate-500">{r.email}</span>
+                            </td>
                             <td className="py-1.5 px-3 font-mono text-slate-900">{r.password}</td>
+                            <td className="py-1.5 px-3 font-mono text-blue-700 font-semibold">
+                              {r.token}
+                            </td>
                             <td className="py-1.5 px-3">
                               <span
                                 className={
@@ -1773,6 +2472,326 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
                     {batchProvisioning
                       ? 'Membuat Akun...'
                       : `Generate Email & Buat Akun (${unprovisionedEmployees.length})`}
+                  </span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {resetTarget && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4"
+          onClick={() => !resettingUser && setResetTarget(null)}
+        >
+          <div
+            className="bg-white border border-slate-200 rounded-xl max-w-xl w-full overflow-hidden shadow-xl max-h-[90vh] flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-4">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900">
+                  Reset ID, Username, Password &amp; Token Pegawai
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Lihat ID login aktif atau lakukan reset ID/username, password, maupun token masuk
+                  pegawai.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={resettingUser}
+                onClick={() => setResetTarget(null)}
+                className="p-1.5 text-slate-400 hover:text-slate-800 rounded-lg"
+                aria-label="Tutup modal reset"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 text-xs overflow-y-auto">
+              {/* Current Account Identity */}
+              <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 space-y-2">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <p className="font-semibold text-slate-900 text-sm">{resetTarget.name}</p>
+                    <p className="text-slate-500 font-mono tabular-nums text-[11px]">
+                      ID/NIP: {resetTarget.nip} · {resetTarget.unit}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleCopyText(
+                        `Nama: ${resetTarget.name}\nID / Username: ${resetTarget.username}\nEmail Login: ${resetTarget.email || '-'}`,
+                        'modal_curr'
+                      )
+                    }
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-md whitespace-nowrap shrink-0"
+                  >
+                    <Copy className="w-3 h-3" />
+                    <span>
+                      {copiedKey === 'modal_curr' ? 'Tersalin' : 'Salin ID & Email'}
+                    </span>
+                  </button>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-2 border-t border-slate-200/80 text-[11px]">
+                  <div>
+                    <span className="text-slate-500">ID / Username Aktif:</span>
+                    <p className="font-mono font-semibold text-slate-900">
+                      {resetTarget.username}
+                    </p>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">Email Login Aktif:</span>
+                    <p className="font-mono font-semibold text-slate-900 break-all">
+                      {resetTarget.email || 'Belum diset'}
+                    </p>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">Status Token Masuk:</span>
+                    <p
+                      className={`font-semibold ${
+                        resetTarget.tokenRequired && resetTarget.hasTokenHash
+                          ? 'text-blue-700'
+                          : 'text-slate-500'
+                      }`}
+                    >
+                      {resetTarget.tokenRequired && resetTarget.hasTokenHash
+                        ? 'Wajib Token (Hash Aktif)'
+                        : 'Tidak Diwajibkan'}
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              {/* Reset Form */}
+              <div className="space-y-3">
+                <div>
+                  <label className="block font-medium text-slate-700 mb-1">
+                    ID Pegawai (NIP), Username, atau Email Login Baru
+                  </label>
+                  <div className="flex flex-wrap gap-1.5">
+                    <input
+                      type="text"
+                      value={resetEmailInput}
+                      onChange={(e) => setResetEmailInput(e.target.value)}
+                      placeholder="NIP atau username@sman9sby.sch.id"
+                      className="flex-1 min-w-[200px] px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => handleGenerateResetUsername('id')}
+                      className="inline-flex items-center gap-1 px-2.5 py-2 font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg whitespace-nowrap shrink-0"
+                    >
+                      <Wand2 className="w-3.5 h-3.5" />
+                      <span>Pakai ID (NIP)</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleGenerateResetUsername('name')}
+                      className="inline-flex items-center gap-1 px-2.5 py-2 font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg whitespace-nowrap shrink-0"
+                    >
+                      <span>Pakai Nama</span>
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    Jika pegawai mengetik NIP/ID saja saat masuk, sistem otomatis mencocokkan ke{' '}
+                    <span className="font-mono">{resetTarget.nip}@{emailDomain}</span>.
+                  </p>
+                </div>
+
+                <div>
+                  <label className="block font-medium text-slate-700 mb-1">
+                    Password Baru (jika mereset password oleh Admin, min. 6 karakter)
+                  </label>
+                  <div className="flex gap-2">
+                    <div className="relative flex-1">
+                      <input
+                        type={showResetPassword ? 'text' : 'password'}
+                        value={resetPasswordInput}
+                        onChange={(e) => setResetPasswordInput(e.target.value)}
+                        className="w-full pl-3 pr-9 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowResetPassword((v) => !v)}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
+                        aria-label="Lihat password baru"
+                      >
+                        {showResetPassword ? (
+                          <EyeOff className="w-3.5 h-3.5" />
+                        ) : (
+                          <Eye className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setResetPasswordInput(generateEmployeePassword())}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg whitespace-nowrap shrink-0"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Acak Password</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-lg bg-blue-50/60 border border-blue-200/80 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="inline-flex items-center gap-2 font-semibold text-slate-800">
+                      <input
+                        type="checkbox"
+                        checked={resetRequireToken}
+                        onChange={(e) => setResetRequireToken(e.target.checked)}
+                        className="rounded border-slate-300"
+                      />
+                      <span>Wajibkan Token Masuk Pegawai saat login</span>
+                    </label>
+                    <span className="text-[11px] text-slate-500">
+                      Disimpan sebagai hash SHA-256
+                    </span>
+                  </div>
+                  {resetRequireToken && (
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        value={resetTokenInput}
+                        onChange={(e) => setResetTokenInput(e.target.value.toUpperCase())}
+                        placeholder="S9-XXXX-XXXX"
+                        className="flex-1 px-3 py-2 bg-white border border-slate-200 rounded-lg font-mono uppercase"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setResetTokenInput(generateEmployeeLoginToken())}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 font-medium text-blue-700 bg-white border border-blue-200 hover:bg-blue-50 rounded-lg whitespace-nowrap shrink-0"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Acak Token Baru</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {resetFeedback && (
+                <div
+                  className={`p-3 rounded-lg border text-[11px] space-y-2 ${
+                    resetFeedback.ok
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                      : 'bg-red-50 border-red-200 text-red-900'
+                  }`}
+                >
+                  <p className="font-medium">{resetFeedback.message}</p>
+                  {resetFeedback.providerDisabled && (
+                    <div className="pt-2 border-t border-red-200 space-y-1.5">
+                      <p>
+                        Aktifkan metode <strong>Email/Password</strong> satu kali di Firebase
+                        Console terlebih dahulu, atau gunakan tombol{' '}
+                        <strong>Simpan / Reset Token Saja</strong>.
+                      </p>
+                      <a
+                        href={FIREBASE_AUTH_PROVIDERS_URL}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 font-semibold text-white bg-red-700 hover:bg-red-800 rounded-md whitespace-nowrap shrink-0"
+                      >
+                        <ExternalLink className="w-3 h-3" />
+                        <span>Buka Pengaturan Sign-in Firebase Console</span>
+                      </a>
+                    </div>
+                  )}
+                  {resetFeedback.ok && (resetFeedback.email || resetFeedback.token) && (
+                    <div className="p-2.5 rounded bg-white border border-emerald-200 flex flex-wrap items-center justify-between gap-2 font-mono">
+                      <div className="space-y-0.5">
+                        {resetFeedback.username && (
+                          <p>
+                            ID / Username: <strong>{resetFeedback.username}</strong>
+                          </p>
+                        )}
+                        {resetFeedback.email && (
+                          <p>
+                            Email Login: <strong>{resetFeedback.email}</strong>
+                          </p>
+                        )}
+                        {resetFeedback.password && (
+                          <p>
+                            Password Baru: <strong>{resetFeedback.password}</strong>
+                          </p>
+                        )}
+                        {resetFeedback.token && (
+                          <p>
+                            Token Masuk: <strong>{resetFeedback.token}</strong>
+                          </p>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleCopyText(
+                            [
+                              resetFeedback.username ? `ID / Username: ${resetFeedback.username}` : '',
+                              resetFeedback.email ? `Email Login: ${resetFeedback.email}` : '',
+                              resetFeedback.password ? `Password Baru: ${resetFeedback.password}` : '',
+                              resetFeedback.token ? `Token Masuk: ${resetFeedback.token}` : '',
+                            ]
+                              .filter(Boolean)
+                              .join('\n'),
+                            'modal_result'
+                          )
+                        }
+                        className="inline-flex items-center gap-1 px-2.5 py-1 bg-emerald-50 border border-emerald-300 rounded text-emerald-800 hover:bg-emerald-100 whitespace-nowrap shrink-0"
+                      >
+                        <Copy className="w-3 h-3" />
+                        <span>
+                          {copiedKey === 'modal_result' ? 'Tersalin' : 'Salin Kredensial'}
+                        </span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-3 border-t border-slate-100">
+                <button
+                  type="button"
+                  disabled={resettingUser}
+                  onClick={() => void handleSendResetEmailFromModal()}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg whitespace-nowrap shrink-0 disabled:opacity-50"
+                >
+                  <Mail className="w-3.5 h-3.5" />
+                  <span>Kirim Link Reset</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={resettingUser || !resetTarget.emp}
+                  onClick={() => void handleExecuteReset('update_token_only')}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 font-medium text-blue-800 bg-blue-100 hover:bg-blue-200 rounded-lg whitespace-nowrap shrink-0 disabled:opacity-50"
+                >
+                  <KeyRound className="w-3.5 h-3.5" />
+                  <span>Simpan / Reset Token Saja</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={resettingUser}
+                  onClick={() => void handleExecuteReset('update_email_only')}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-lg whitespace-nowrap shrink-0 disabled:opacity-50"
+                >
+                  <Pencil className="w-3.5 h-3.5" />
+                  <span>Simpan ID / Email Saja</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={resettingUser}
+                  onClick={() => void handleExecuteReset('reset_username_and_password')}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg whitespace-nowrap shrink-0 disabled:opacity-50"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>
+                    {resettingUser
+                      ? 'Mereset Akun...'
+                      : 'Reset ID, Password & Token'}
                   </span>
                 </button>
               </div>

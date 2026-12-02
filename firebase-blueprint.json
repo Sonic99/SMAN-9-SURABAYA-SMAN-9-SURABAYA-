@@ -123,6 +123,16 @@
           "type": "boolean",
           "description": "Menandakan akun email & password login pegawai sudah dibuat oleh Admin"
         },
+        "loginTokenHash": {
+          "type": "string",
+          "pattern": "^$|^[a-f0-9]{64}$",
+          "maxLength": 64,
+          "description": "Hash SHA-256 dari token akses login pegawai yang diterbitkan Admin"
+        },
+        "tokenRequired": {
+          "type": "boolean",
+          "description": "Menandakan pegawai wajib memasukkan token akses selain ID dan password saat masuk"
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"

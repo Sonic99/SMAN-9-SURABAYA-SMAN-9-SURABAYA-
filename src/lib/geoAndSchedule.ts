@@ -449,3 +449,89 @@ export function generateEmployeePassword(): string {
   return `Sman9@${suffix}`;
 }
 
+export function resolveLoginEmail(
+  emailOrUsername: string,
+  domain: string = DEFAULT_EMPLOYEE_EMAIL_DOMAIN
+): string {
+  const clean = emailOrUsername.trim().toLowerCase();
+  if (!clean) return '';
+  if (clean.includes('@')) return clean;
+  const cleanDomain =
+    domain
+      .trim()
+      .toLowerCase()
+      .replace(/^@+/, '')
+      .replace(/[^a-z0-9.-]/g, '') || DEFAULT_EMPLOYEE_EMAIL_DOMAIN;
+  return `${clean.replace(/[^a-z0-9._-]/g, '')}@${cleanDomain}`;
+}
+
+export function extractUsernameFromEmail(email: string): string {
+  const clean = (email || '').trim().toLowerCase();
+  if (!clean) return '-';
+  const atIdx = clean.indexOf('@');
+  if (atIdx <= 0) return clean;
+  return clean.slice(0, atIdx);
+}
+
+export function generateEmployeeIdEmail(
+  nip: string,
+  existingEmails?: Iterable<string>,
+  domain: string = DEFAULT_EMPLOYEE_EMAIL_DOMAIN
+): string {
+  const cleanDomain =
+    domain
+      .trim()
+      .toLowerCase()
+      .replace(/^@+/, '')
+      .replace(/[^a-z0-9.-]/g, '') || DEFAULT_EMPLOYEE_EMAIL_DOMAIN;
+
+  const existingSet = new Set<string>();
+  if (existingEmails) {
+    for (const em of existingEmails) {
+      if (em) existingSet.add(em.trim().toLowerCase());
+    }
+  }
+
+  let baseId = nip
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]/g, '')
+    .replace(/^[._-]+|[._-]+$/g, '')
+    .slice(0, 40);
+
+  if (!baseId) {
+    baseId = `pegawai.${Date.now()}`;
+  }
+
+  const candidate = `${baseId}@${cleanDomain}`;
+  if (!existingSet.has(candidate)) {
+    return candidate;
+  }
+
+  let counter = 2;
+  while (existingSet.has(`${baseId}.${counter}@${cleanDomain}`)) {
+    counter++;
+  }
+  return `${baseId}.${counter}@${cleanDomain}`;
+}
+
+export function generateEmployeeLoginToken(): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const buf = new Uint32Array(8);
+  crypto.getRandomValues(buf);
+  const part1 = Array.from(buf.slice(0, 4), (v) => chars[v % chars.length]).join('');
+  const part2 = Array.from(buf.slice(4, 8), (v) => chars[v % chars.length]).join('');
+  return `S9-${part1}-${part2}`;
+}
+
+export function normalizeLoginToken(token: string): string {
+  return token.trim().toUpperCase();
+}
+
+export async function sha256Hex(value: string): Promise<string> {
+  const encoded = new TextEncoder().encode(value);
+  const digest = await crypto.subtle.digest('SHA-256', encoded);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}

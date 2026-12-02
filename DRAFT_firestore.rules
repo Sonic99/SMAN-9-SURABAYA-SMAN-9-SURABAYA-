@@ -83,7 +83,8 @@ service cloud.firestore {
       && data.keys().hasOnly([
         'id', 'nip', 'name', 'jabatan', 'golongan', 'email', 'workcode',
         'homeAddress', 'homeLat', 'homeLng', 'homeLocked', 'isSecured',
-        'authUid', 'accountProvisioned', 'createdAt', 'updatedAt'
+        'authUid', 'accountProvisioned', 'loginTokenHash', 'tokenRequired',
+        'createdAt', 'updatedAt'
       ])
       && data.id is string && data.id == empId && isValidId(data.id)
       && data.nip is string && data.nip.size() >= 1 && data.nip.size() <= 40
@@ -99,6 +100,8 @@ service cloud.firestore {
       && data.isSecured is bool
       && (!('authUid' in data) || (data.authUid is string && data.authUid.size() <= 128))
       && (!('accountProvisioned' in data) || data.accountProvisioned is bool)
+      && (!('loginTokenHash' in data) || (data.loginTokenHash is string && data.loginTokenHash.size() <= 64 && data.loginTokenHash.matches('^$|^[a-f0-9]{64}$')))
+      && (!('tokenRequired' in data) || data.tokenRequired is bool)
       && data.createdAt is timestamp
       && data.updatedAt is timestamp;
     }
@@ -278,13 +281,15 @@ service cloud.firestore {
         && (
           // Action: Unlock or Lock security status
           incoming().diff(existing()).affectedKeys().hasOnly(['isSecured', 'updatedAt']) ||
-          // Action: Provision employee email & authUid
-          incoming().diff(existing()).affectedKeys().hasOnly(['email', 'authUid', 'accountProvisioned', 'updatedAt']) ||
+          // Action: Provision or reset employee email, authUid, and login token hash
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'email', 'authUid', 'accountProvisioned', 'loginTokenHash', 'tokenRequired', 'updatedAt'
+          ]) ||
           // Action: Edit employee details only when not locked, or when explicitly securing
           (existing().isSecured == false && incoming().diff(existing()).affectedKeys().hasOnly([
             'nip', 'name', 'jabatan', 'golongan', 'email', 'workcode',
             'homeAddress', 'homeLat', 'homeLng', 'homeLocked', 'isSecured',
-            'authUid', 'accountProvisioned', 'updatedAt'
+            'authUid', 'accountProvisioned', 'loginTokenHash', 'tokenRequired', 'updatedAt'
           ]))
         );
 

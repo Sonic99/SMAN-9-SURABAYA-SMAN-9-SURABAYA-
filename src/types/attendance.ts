@@ -34,6 +34,8 @@ export interface EmployeeRecord {
   isSecured: boolean;
   authUid?: string;
   accountProvisioned?: boolean;
+  loginTokenHash?: string;
+  tokenRequired?: boolean;
   createdAt?: unknown;
   updatedAt?: unknown;
 }

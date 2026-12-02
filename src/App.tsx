@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   User,
   onAuthStateChanged,
@@ -10,6 +10,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
   onSnapshot,
   query,
   serverTimestamp,
@@ -56,7 +57,10 @@ import {
   evaluateAttendanceSchedule,
   getExpectedDepartureLabel,
   getWibTimeParts,
+  normalizeLoginToken,
+  resolveLoginEmail,
   reverseGeocode,
+  sha256Hex,
   SMAN9_SURABAYA,
   WFH_RADIUS_METERS,
 } from './lib/geoAndSchedule';
@@ -98,8 +102,10 @@ export default function App() {
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [loginEmail, setLoginEmail] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
+  const [loginToken, setLoginToken] = useState('');
   const [showLoginPassword, setShowLoginPassword] = useState(false);
   const [signingInEmail, setSigningInEmail] = useState(false);
+  const isVerifyingLoginRef = useRef(false);
 
   const [activeNav, setActiveNav] = useState<NavTab>('presensi');
   const [workMode, setWorkMode] = useState<WorkMode>('WFO');
@@ -198,6 +204,9 @@ export default function App() {
   // Auth listener & User Profile Bootstrap
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (user) => {
+      if (isVerifyingLoginRef.current) {
+        return;
+      }
       setAuthUser(user);
       if (!user) {
         setProfile(null);
@@ -212,6 +221,7 @@ export default function App() {
       }
 
       try {
+        await user.getIdToken();
         const userRef = doc(db, 'users', user.uid);
         const snap = await getDoc(userRef);
         if (!snap.exists()) {
@@ -510,18 +520,56 @@ export default function App() {
 
   const handleSignInWithEmail = async (e: React.FormEvent) => {
     e.preventDefault();
-    const cleanEmail = loginEmail.trim();
-    if (!cleanEmail || !loginPassword) {
-      setAuthError('Masukkan email dan password presensi Anda.');
+    const resolvedEmail = resolveLoginEmail(loginEmail);
+    if (!resolvedEmail || !resolvedEmail.includes('@') || !loginPassword) {
+      setAuthError('Masukkan ID pegawai/email dan password presensi Anda.');
       setAuthProviderDisabled(false);
       return;
     }
     setAuthError(null);
     setAuthProviderDisabled(false);
     setSigningInEmail(true);
+    isVerifyingLoginRef.current = true;
     try {
-      await signInWithEmailPassword(cleanEmail, loginPassword);
+      const cred = await signInWithEmailPassword(resolvedEmail, loginPassword);
+
+      // Verify Firebase ID token & employee access token hash before admitting session
+      await cred.user.getIdToken(true);
+
+      const empQuery = query(
+        collection(db, 'employees'),
+        where('authUid', '==', cred.user.uid)
+      );
+      const empSnap = await getDocs(empQuery);
+      const empData = empSnap.docs[0]?.data() as EmployeeRecord | undefined;
+
+      if (empData?.tokenRequired && empData.loginTokenHash) {
+        const normalized = normalizeLoginToken(loginToken);
+        const enteredHash = normalized ? await sha256Hex(normalized) : '';
+        if (!normalized || enteredHash !== empData.loginTokenHash) {
+          await signOut(auth);
+          setAuthUser(null);
+          setAuthError(
+            'Token masuk pegawai tidak sesuai atau wajib diisi. Periksa Token Masuk dari Admin Kepegawaian.'
+          );
+          return;
+        }
+      }
+
+      const userSnap = await getDoc(doc(db, 'users', cred.user.uid));
+      if (!userSnap.exists() && !cred.user.emailVerified) {
+        await signOut(auth);
+        setAuthUser(null);
+        setAuthError(
+          'Akun ini belum didaftarkan oleh Admin e-Presensi SMAN 9 Surabaya. Hubungi Admin kepegawaian.'
+        );
+        return;
+      }
+
       setLoginPassword('');
+      setLoginToken('');
+      setAuthUser(cred.user);
+      setAuthReady(true);
     } catch (err) {
       const code = (err as { code?: string })?.code || '';
       if (code === 'auth/operation-not-allowed') {
@@ -535,16 +583,17 @@ export default function App() {
         code === 'auth/user-not-found'
       ) {
         setAuthError(
-          'Email atau password tidak cocok. Gunakan email otomatis dan password yang diberikan oleh Admin.'
+          'ID Pegawai/email atau password tidak cocok. Minta Admin memeriksa atau mereset akun & token Anda.'
         );
       } else if (code === 'auth/too-many-requests') {
         setAuthError('Terlalu banyak percobaan login. Silakan tunggu beberapa saat.');
       } else {
         setAuthError(
-          err instanceof Error ? err.message : 'Gagal masuk dengan email dan password.'
+          err instanceof Error ? err.message : 'Gagal masuk dengan ID pegawai dan password.'
         );
       }
     } finally {
+      isVerifyingLoginRef.current = false;
       setSigningInEmail(false);
     }
   };
@@ -882,18 +931,24 @@ export default function App() {
   const handleProvisionEmployeeAccount = async (
     emp: EmployeeRecord,
     targetEmail: string,
-    password: string
+    password: string,
+    tokenOptions?: { loginToken?: string; requireToken?: boolean }
   ): Promise<{ ok: boolean; email: string; error?: string; code?: string }> => {
     const cleanEmail = clampStr(targetEmail.toLowerCase(), 160);
     if (!isAdmin) {
       return { ok: false, email: cleanEmail, error: 'Hanya Admin yang dapat membuat akun.' };
     }
     if (!cleanEmail || !cleanEmail.includes('@')) {
-      return { ok: false, email: cleanEmail, error: 'Format email tidak valid.' };
+      return { ok: false, email: cleanEmail, error: 'Format ID/email tidak valid.' };
     }
     if (password.length < 6) {
       return { ok: false, email: cleanEmail, error: 'Password minimal 6 karakter.' };
     }
+
+    const requireToken = Boolean(tokenOptions?.requireToken && tokenOptions.loginToken?.trim());
+    const tokenHash = requireToken
+      ? await sha256Hex(normalizeLoginToken(tokenOptions!.loginToken!))
+      : '';
 
     try {
       const { uid } = await provisionEmployeeEmailAuth(cleanEmail, password);
@@ -908,6 +963,7 @@ export default function App() {
         email: cleanEmail,
         authUid: uid,
         accountProvisioned: true,
+        ...(requireToken ? { loginTokenHash: tokenHash, tokenRequired: true } : {}),
         updatedAt: serverTimestamp(),
       });
 
@@ -996,6 +1052,213 @@ export default function App() {
       return {
         ok: false,
         error: err instanceof Error ? err.message : 'Gagal mengirim email reset password.',
+      };
+    }
+  };
+
+  const handleAdminResetEmployeeCredentials = async (
+    emp: EmployeeRecord | null,
+    linkedUser: UserProfile | null,
+    options: {
+      mode: 'update_email_only' | 'reset_username_and_password' | 'update_token_only';
+      newEmailOrUsername: string;
+      newPassword?: string;
+      newLoginToken?: string;
+      requireToken?: boolean;
+      domain?: string;
+    }
+  ): Promise<{ ok: boolean; email: string; uid?: string; error?: string; code?: string }> => {
+    const cleanEmail = clampStr(
+      resolveLoginEmail(options.newEmailOrUsername, options.domain),
+      160
+    );
+    if (!isAdmin || !authUser) {
+      return {
+        ok: false,
+        email: cleanEmail,
+        error: 'Hanya Admin yang dapat mereset ID, password, dan token pegawai.',
+      };
+    }
+    if (options.mode !== 'update_token_only' && (!cleanEmail || !cleanEmail.includes('@'))) {
+      return { ok: false, email: cleanEmail, error: 'Format ID/username atau email tidak valid.' };
+    }
+
+    const tokenNormalized = normalizeLoginToken(options.newLoginToken || '');
+    const wantToken = Boolean(options.requireToken);
+    if (wantToken && tokenNormalized.length < 4 && options.mode === 'update_token_only') {
+      return {
+        ok: false,
+        email: cleanEmail,
+        error: 'Token masuk minimal 4 karakter jika mode wajib token diaktifkan.',
+      };
+    }
+    const tokenHash =
+      wantToken && tokenNormalized.length >= 4 ? await sha256Hex(tokenNormalized) : '';
+
+    try {
+      if (options.mode === 'update_token_only') {
+        if (!emp) {
+          return {
+            ok: false,
+            email: cleanEmail,
+            error: 'Pegawai belum terdaftar di master database pegawai.',
+          };
+        }
+        await updateDoc(doc(db, 'employees', emp.id), {
+          tokenRequired: wantToken,
+          loginTokenHash: wantToken ? tokenHash : '',
+          updatedAt: serverTimestamp(),
+        });
+        return { ok: true, email: emp.email || cleanEmail };
+      }
+
+      if (options.mode === 'update_email_only') {
+        if (emp) {
+          await updateDoc(doc(db, 'employees', emp.id), {
+            email: cleanEmail,
+            ...(typeof options.requireToken === 'boolean'
+              ? {
+                  tokenRequired: wantToken && Boolean(tokenHash || emp.loginTokenHash),
+                  ...(tokenHash ? { loginTokenHash: tokenHash } : !wantToken ? { loginTokenHash: '' } : {}),
+                }
+              : {}),
+            updatedAt: serverTimestamp(),
+          });
+        } else if (linkedUser) {
+          const cleanNip = clampStr(linkedUser.nip || linkedUser.uid.slice(0, 12), 40);
+          const newEmpId = `emp_${cleanNip.replace(/[^a-zA-Z0-9_-]/g, '') || Date.now()}`;
+          await setDoc(doc(db, 'employees', newEmpId), {
+            id: newEmpId,
+            nip: cleanNip,
+            name: clampStr(linkedUser.name || 'Pegawai SMAN 9', 100),
+            jabatan: clampStr(linkedUser.unit || 'Guru / Pegawai', 80),
+            golongan: '-',
+            email: cleanEmail,
+            workcode: clampStr(linkedUser.workcode || DEFAULT_WORKCODE, 80),
+            homeAddress: clampStr(linkedUser.homeAddress || '', 260),
+            homeLat: Number.isFinite(linkedUser.homeLat) ? linkedUser.homeLat : 0,
+            homeLng: Number.isFinite(linkedUser.homeLng) ? linkedUser.homeLng : 0,
+            homeLocked: Boolean(linkedUser.homeLocked),
+            isSecured: true,
+            authUid: linkedUser.uid,
+            accountProvisioned: false,
+            ...(tokenHash ? { loginTokenHash: tokenHash, tokenRequired: true } : {}),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        return { ok: true, email: cleanEmail };
+      }
+
+      const pwd = options.newPassword || '';
+      if (pwd.length < 6) {
+        return { ok: false, email: cleanEmail, error: 'Password baru minimal 6 karakter.' };
+      }
+
+      const { uid: newUid } = await provisionEmployeeEmailAuth(cleanEmail, pwd);
+      const sourceLat = linkedUser?.homeLat ?? emp?.homeLat ?? 0;
+      const sourceLng = linkedUser?.homeLng ?? emp?.homeLng ?? 0;
+      const safeLat = Number.isFinite(sourceLat) ? Math.max(-90, Math.min(90, sourceLat)) : 0;
+      const safeLng = Number.isFinite(sourceLng) ? Math.max(-180, Math.min(180, sourceLng)) : 0;
+      const safeAddr = clampStr(linkedUser?.homeAddress || emp?.homeAddress || '', 260);
+      const safeLocked = Boolean(
+        (linkedUser?.homeLocked ?? emp?.homeLocked) && (safeLat !== 0 || safeLng !== 0)
+      );
+      const safeName = clampStr(emp?.name || linkedUser?.name || 'Pegawai SMAN 9', 100);
+      const safeNip = clampStr(emp?.nip || linkedUser?.nip || newUid.slice(0, 12), 40);
+      const safeUnit = clampStr(emp?.jabatan || linkedUser?.unit || 'Guru / Pegawai', 80);
+      const safeWorkcode = clampStr(emp?.workcode || linkedUser?.workcode || DEFAULT_WORKCODE, 80);
+
+      const profilePayload: UserProfile = {
+        uid: newUid,
+        name: safeName,
+        email: cleanEmail,
+        nip: safeNip,
+        unit: safeUnit,
+        workcode: safeWorkcode,
+        role: 'staff',
+        homeAddress: safeAddr,
+        homeLat: safeLat,
+        homeLng: safeLng,
+        homeLocked: safeLocked,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      await setDoc(doc(db, 'users', newUid), profilePayload);
+
+      const nextTokenRequired = Boolean(wantToken && (tokenHash || emp?.loginTokenHash));
+      const nextTokenHash = tokenHash || (nextTokenRequired ? emp?.loginTokenHash || '' : '');
+
+      if (emp) {
+        await updateDoc(doc(db, 'employees', emp.id), {
+          email: cleanEmail,
+          authUid: newUid,
+          accountProvisioned: true,
+          tokenRequired: nextTokenRequired,
+          loginTokenHash: nextTokenRequired ? nextTokenHash : '',
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        const newEmpId = `emp_${safeNip.replace(/[^a-zA-Z0-9_-]/g, '') || Date.now()}`;
+        await setDoc(doc(db, 'employees', newEmpId), {
+          id: newEmpId,
+          nip: safeNip,
+          name: safeName,
+          jabatan: safeUnit,
+          golongan: '-',
+          email: cleanEmail,
+          workcode: safeWorkcode,
+          homeAddress: safeAddr,
+          homeLat: safeLat,
+          homeLng: safeLng,
+          homeLocked: safeLocked,
+          isSecured: true,
+          authUid: newUid,
+          accountProvisioned: true,
+          ...(nextTokenRequired ? { tokenRequired: true, loginTokenHash: nextTokenHash } : {}),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      const oldUid = linkedUser?.uid || emp?.authUid;
+      if (oldUid && oldUid !== newUid && oldUid !== authUser.uid && linkedUser?.role !== 'admin') {
+        try {
+          await deleteDoc(doc(db, 'users', oldUid));
+        } catch {
+          // Non-blocking cleanup of superseded profile doc
+        }
+      }
+
+      return { ok: true, email: cleanEmail, uid: newUid };
+    } catch (err) {
+      const code = (err as { code?: string })?.code || '';
+      if (code === 'auth/operation-not-allowed') {
+        return {
+          ok: false,
+          code,
+          email: cleanEmail,
+          error:
+            'Provider Email/Password belum aktif di Firebase Console (Authentication → Sign-in method → Email/Password).',
+        };
+      }
+      if (code === 'auth/email-already-in-use') {
+        return {
+          ok: false,
+          code,
+          email: cleanEmail,
+          error:
+            'ID/email tersebut sudah terdaftar di Firebase Auth. Klik tombol buat ID reset otomatis atau kirim tautan reset password ke email.',
+        };
+      }
+      if (code === 'auth/weak-password') {
+        return { ok: false, code, email: cleanEmail, error: 'Password terlalu lemah (min. 6 karakter).' };
+      }
+      return {
+        ok: false,
+        code,
+        email: cleanEmail,
+        error: err instanceof Error ? err.message : 'Gagal mereset akun pegawai.',
       };
     }
   };
@@ -1171,23 +1434,23 @@ export default function App() {
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-semibold text-slate-900 inline-flex items-center gap-1.5">
                     <KeyRound className="w-3.5 h-3.5 text-blue-700" />
-                    Masuk Pegawai (Email &amp; Password)
+                    Masuk Pegawai (ID, Password &amp; Token)
                   </span>
-                  <span className="text-[11px] text-slate-500">Akun dari Admin</span>
+                  <span className="text-[11px] text-slate-500">Sesi Token Firebase</span>
                 </div>
                 <div className="space-y-2.5 text-xs">
                   <div>
                     <label className="block font-medium text-slate-700 mb-1">
-                      Email Presensi Pegawai
+                      ID Pegawai (NIP) / Username / Email
                     </label>
                     <div className="relative">
                       <Mail className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                       <input
-                        type="email"
+                        type="text"
                         required
                         value={loginEmail}
                         onChange={(e) => setLoginEmail(e.target.value)}
-                        placeholder="nama.pegawai@sman9sby.sch.id"
+                        placeholder="NIP / ID Pegawai, username, atau email"
                         className="w-full pl-9 pr-3 py-2 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
                       />
                     </div>
@@ -1217,6 +1480,18 @@ export default function App() {
                       </button>
                     </div>
                   </div>
+                  <div>
+                    <label className="block font-medium text-slate-700 mb-1">
+                      Token Masuk Pegawai
+                    </label>
+                    <input
+                      type="text"
+                      value={loginToken}
+                      onChange={(e) => setLoginToken(e.target.value.toUpperCase())}
+                      placeholder="Contoh: S9-XXXX-XXXX (jika diwajibkan Admin)"
+                      className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono uppercase focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    />
+                  </div>
                 </div>
                 <button
                   type="submit"
@@ -1224,8 +1499,12 @@ export default function App() {
                   className="w-full inline-flex items-center justify-center gap-2 px-5 py-2.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors disabled:opacity-50"
                 >
                   <LogIn className="w-3.5 h-3.5" />
-                  <span>{signingInEmail ? 'Memverifikasi...' : 'Masuk Presensi'}</span>
+                  <span>{signingInEmail ? 'Memverifikasi Token...' : 'Masuk Presensi'}</span>
                 </button>
+                <p className="text-[11px] text-slate-500 text-center">
+                  Lupa ID, password, atau token? Hubungi Admin Kepegawaian untuk melihat atau
+                  mereset kredensial Anda.
+                </p>
               </form>
 
               <div className="relative flex items-center py-0.5">
@@ -1659,6 +1938,7 @@ export default function App() {
         {activeNav === 'pegawai' && (
           <EmployeeDbPanel
             employees={employees}
+            allUsers={allUsers}
             isAdmin={isAdmin}
             defaultWorkcode={schoolConfig.workcode || DEFAULT_WORKCODE}
             onAddOrUpdateEmployee={handleAddOrUpdateEmployee}
@@ -1669,6 +1949,7 @@ export default function App() {
             onProvisionEmployeeAccount={handleProvisionEmployeeAccount}
             onBatchAssignEmailsOnly={handleBatchAssignEmailsOnly}
             onSendPasswordReset={handleSendPasswordReset}
+            onAdminResetEmployeeCredentials={handleAdminResetEmployeeCredentials}
           />
         )}
 
