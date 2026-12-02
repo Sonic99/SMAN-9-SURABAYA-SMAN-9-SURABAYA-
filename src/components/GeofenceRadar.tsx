@@ -78,6 +78,11 @@ export const GeofenceRadar: React.FC<GeofenceRadarProps> = ({
           </div>
           <h3 className="text-base font-semibold text-slate-900 mt-1">{targetName}</h3>
           <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">{targetAddress}</p>
+          {(targetLat !== 0 || targetLng !== 0) && (
+            <p className="text-[11px] font-mono tabular-nums text-slate-500 mt-1">
+              Titik Acuan: {targetLat.toFixed(6)}, {targetLng.toFixed(6)}
+            </p>
+          )}
         </div>
         <button
           type="button"

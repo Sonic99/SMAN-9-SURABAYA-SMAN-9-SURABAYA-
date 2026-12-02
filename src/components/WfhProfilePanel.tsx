@@ -285,7 +285,7 @@ export const WfhProfilePanel: React.FC<WfhProfilePanelProps> = ({
                   value={homeLat}
                   onChange={(e) => setHomeLat(e.target.value)}
                   disabled={!canEditHome}
-                  placeholder="-7.257500"
+                  placeholder="-7.257791"
                   className="w-full px-3 py-2 text-sm font-mono tabular-nums bg-slate-50 border border-slate-200 rounded-lg disabled:bg-slate-100 disabled:text-slate-600"
                 />
               </div>
@@ -299,7 +299,7 @@ export const WfhProfilePanel: React.FC<WfhProfilePanelProps> = ({
                   value={homeLng}
                   onChange={(e) => setHomeLng(e.target.value)}
                   disabled={!canEditHome}
-                  placeholder="112.750200"
+                  placeholder="112.750441"
                   className="w-full px-3 py-2 text-sm font-mono tabular-nums bg-slate-50 border border-slate-200 rounded-lg disabled:bg-slate-100 disabled:text-slate-600"
                 />
               </div>
@@ -416,7 +416,7 @@ export const WfhProfilePanel: React.FC<WfhProfilePanelProps> = ({
               <li>
                 <strong className="text-slate-900">WFO (Sekolah):</strong> Radius maksimal{' '}
                 <span className="font-mono tabular-nums font-semibold">200 m</span> dari titik
-                koordinat SMA Negeri 9 Surabaya (<span className="font-mono">-7.2575, 112.7502</span>).
+                koordinat SMA Negeri 9 Surabaya (<span className="font-mono">-7.257791, 112.750441</span>).
               </li>
               <li>
                 <strong className="text-slate-900">WFH (Rumah):</strong> Radius maksimal{' '}
