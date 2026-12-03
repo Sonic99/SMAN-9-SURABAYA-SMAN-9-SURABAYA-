@@ -473,6 +473,32 @@ export function extractUsernameFromEmail(email: string): string {
   return clean.slice(0, atIdx);
 }
 
+export function normalizeEmployeeIdUsername(idOrNip: string): string {
+  return idOrNip
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]/g, '')
+    .replace(/^[._-]+|[._-]+$/g, '')
+    .slice(0, 40);
+}
+
+export function resolveEmployeeIdAuthEmail(
+  employeeId: string,
+  domain: string = DEFAULT_EMPLOYEE_EMAIL_DOMAIN
+): string {
+  const trimmed = employeeId.trim();
+  if (!trimmed || trimmed.includes('@')) return '';
+  const cleanId = normalizeEmployeeIdUsername(trimmed);
+  if (!cleanId) return '';
+  const cleanDomain =
+    domain
+      .trim()
+      .toLowerCase()
+      .replace(/^@+/, '')
+      .replace(/[^a-z0-9.-]/g, '') || DEFAULT_EMPLOYEE_EMAIL_DOMAIN;
+  return `${cleanId}@${cleanDomain}`;
+}
+
 export function generateEmployeeIdEmail(
   nip: string,
   existingEmails?: Iterable<string>,
@@ -492,13 +518,7 @@ export function generateEmployeeIdEmail(
     }
   }
 
-  let baseId = nip
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9._-]/g, '')
-    .replace(/^[._-]+|[._-]+$/g, '')
-    .slice(0, 40);
-
+  let baseId = normalizeEmployeeIdUsername(nip);
   if (!baseId) {
     baseId = `pegawai.${Date.now()}`;
   }
