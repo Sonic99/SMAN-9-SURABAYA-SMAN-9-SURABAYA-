@@ -29,10 +29,16 @@ service cloud.firestore {
         && request.auth.token.firebase.sign_in_provider == 'password';
     }
 
-    // Password-provisioned users may only access resources once an Admin has created their users/{uid} profile
+    function isUserLoginActive() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && (!('loginEnabled' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data)
+            || get(/databases/$(database)/documents/users/$(request.auth.uid)).data.loginEnabled == true);
+    }
+
+    // Password-provisioned users may only access resources once an Admin has created their users/{uid} profile and loginEnabled is active
     function isProvisionedUser() {
       return isSignedIn()
-        || (isPasswordAccount() && exists(/databases/$(database)/documents/users/$(request.auth.uid)));
+        || (isPasswordAccount() && isUserLoginActive());
     }
 
     function isOwner(uid) {
@@ -57,6 +63,7 @@ service cloud.firestore {
       && data.keys().hasOnly([
         'uid', 'name', 'email', 'nip', 'unit', 'workcode', 'role',
         'homeAddress', 'homeLat', 'homeLng', 'homeLocked',
+        'loginEnabled', 'tokenVersion', 'employeeId',
         'createdAt', 'updatedAt'
       ])
       && data.uid is string && data.uid == uid && isValidId(data.uid)
@@ -70,6 +77,9 @@ service cloud.firestore {
       && data.homeLat is number && data.homeLat >= -90 && data.homeLat <= 90
       && data.homeLng is number && data.homeLng >= -180 && data.homeLng <= 180
       && data.homeLocked is bool
+      && (!('loginEnabled' in data) || data.loginEnabled is bool)
+      && (!('tokenVersion' in data) || (data.tokenVersion is number && data.tokenVersion >= 1 && data.tokenVersion <= 1000000))
+      && (!('employeeId' in data) || (data.employeeId is string && data.employeeId.size() <= 128))
       && data.createdAt is timestamp
       && data.updatedAt is timestamp;
     }
@@ -84,6 +94,7 @@ service cloud.firestore {
         'id', 'nip', 'name', 'jabatan', 'golongan', 'email', 'workcode',
         'homeAddress', 'homeLat', 'homeLng', 'homeLocked', 'isSecured',
         'authUid', 'accountProvisioned', 'loginTokenHash', 'tokenRequired',
+        'loginEnabled', 'disabledReason', 'tokenVersion', 'lastResetBy',
         'createdAt', 'updatedAt'
       ])
       && data.id is string && data.id == empId && isValidId(data.id)
@@ -102,6 +113,10 @@ service cloud.firestore {
       && (!('accountProvisioned' in data) || data.accountProvisioned is bool)
       && (!('loginTokenHash' in data) || (data.loginTokenHash is string && data.loginTokenHash.size() <= 64 && data.loginTokenHash.matches('^$|^[a-f0-9]{64}$')))
       && (!('tokenRequired' in data) || data.tokenRequired is bool)
+      && (!('loginEnabled' in data) || data.loginEnabled is bool)
+      && (!('disabledReason' in data) || (data.disabledReason is string && data.disabledReason.size() <= 160))
+      && (!('tokenVersion' in data) || (data.tokenVersion is number && data.tokenVersion >= 1 && data.tokenVersion <= 1000000))
+      && (!('lastResetBy' in data) || (data.lastResetBy is string && data.lastResetBy.size() <= 160))
       && data.createdAt is timestamp
       && data.updatedAt is timestamp;
     }
@@ -210,6 +225,21 @@ service cloud.firestore {
       && data.createdAt is timestamp;
     }
 
+    function isValidLoginIndex(data, idHash) {
+      return data.keys().hasAll([
+        'idHash', 'authAlias', 'loginEnabled', 'disabledReason', 'tokenVersion', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'idHash', 'authAlias', 'loginEnabled', 'disabledReason', 'tokenVersion', 'updatedAt'
+      ])
+      && data.idHash is string && data.idHash == idHash && data.idHash.matches('^[a-f0-9]{64}$')
+      && data.authAlias is string && data.authAlias.size() >= 5 && data.authAlias.size() <= 160
+      && data.loginEnabled is bool
+      && data.disabledReason is string && data.disabledReason.size() <= 160
+      && data.tokenVersion is number && data.tokenVersion >= 1 && data.tokenVersion <= 1000000
+      && data.updatedAt is timestamp;
+    }
+
     // --- Collection Rules ---
 
     // 1. User Profiles & Locked WFH Home Coordinates
@@ -236,7 +266,8 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
-            'name', 'nip', 'unit', 'workcode', 'role', 'homeAddress', 'homeLat', 'homeLng', 'homeLocked', 'updatedAt'
+            'name', 'nip', 'unit', 'workcode', 'role', 'homeAddress', 'homeLat', 'homeLng', 'homeLocked',
+            'loginEnabled', 'tokenVersion', 'employeeId', 'updatedAt'
           ])) ||
           (request.auth.uid == uid
             && incoming().role == existing().role
@@ -285,15 +316,17 @@ service cloud.firestore {
         && (
           // Action: Unlock or Lock security status
           incoming().diff(existing()).affectedKeys().hasOnly(['isSecured', 'updatedAt']) ||
-          // Action: Provision or reset employee email, authUid, and login token hash
+          // Action: Provision, reset, disable, or enable employee login credentials
           incoming().diff(existing()).affectedKeys().hasOnly([
-            'email', 'authUid', 'accountProvisioned', 'loginTokenHash', 'tokenRequired', 'updatedAt'
+            'email', 'authUid', 'accountProvisioned', 'loginTokenHash', 'tokenRequired',
+            'loginEnabled', 'disabledReason', 'tokenVersion', 'lastResetBy', 'updatedAt'
           ]) ||
           // Action: Edit employee details only when not locked, or when explicitly securing
           (existing().isSecured == false && incoming().diff(existing()).affectedKeys().hasOnly([
             'nip', 'name', 'jabatan', 'golongan', 'email', 'workcode',
             'homeAddress', 'homeLat', 'homeLng', 'homeLocked', 'isSecured',
-            'authUid', 'accountProvisioned', 'loginTokenHash', 'tokenRequired', 'updatedAt'
+            'authUid', 'accountProvisioned', 'loginTokenHash', 'tokenRequired',
+            'loginEnabled', 'disabledReason', 'tokenVersion', 'lastResetBy', 'updatedAt'
           ]))
         );
 
@@ -345,10 +378,12 @@ service cloud.firestore {
       allow update: if isValidId(recordId)
         && isAdmin()
         && isValidAttendance(incoming(), recordId)
-        && incoming().uid == existing().uid
         && incoming().id == existing().id
         && incoming().createdAt == existing().createdAt
-        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'notes', 'lateMinutes', 'earlyLeaveMinutes', 'workcode']);
+        && (
+          (incoming().uid == existing().uid && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'notes', 'lateMinutes', 'earlyLeaveMinutes', 'workcode'])) ||
+          (isValidId(incoming().uid) && incoming().diff(existing()).affectedKeys().hasOnly(['uid']))
+        );
 
       allow delete: if isValidId(recordId) && isAdmin();
     }
@@ -370,14 +405,18 @@ service cloud.firestore {
 
       allow update: if isValidId(requestId)
         && isAdmin()
-        && existing().status == 'pending'
         && isValidUnlockRequest(incoming(), requestId)
-        && incoming().uid == existing().uid
         && incoming().id == existing().id
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().status in ['approved', 'rejected']
-        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedBy', 'updatedAt']);
+        && (
+          (existing().status == 'pending'
+            && incoming().uid == existing().uid
+            && incoming().status in ['approved', 'rejected']
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedBy', 'updatedAt'])) ||
+          (isValidId(incoming().uid)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['uid', 'updatedAt']))
+        );
 
       allow delete: if isValidId(requestId) && (isAdmin() || (isProvisionedUser() && existing().uid == request.auth.uid && existing().status == 'pending'));
     }
@@ -389,6 +428,18 @@ service cloud.firestore {
       allow create: if isValidId(uid) && isAdmin() && isValidAdminEntry(incoming(), uid) && incoming().createdAt == request.time;
       allow update: if false;
       allow delete: if isValidId(uid) && isBootstrappedAdmin();
+    }
+
+    // 7. Non-PII Login Index (Hashed Employee ID -> Active Auth Alias & Enable/Disable Flag)
+    match /loginIndex/{idHash} {
+      allow get: if isValidId(idHash) && idHash.matches('^[a-f0-9]{64}$');
+      allow list: if false;
+      allow create, update: if isValidId(idHash)
+        && idHash.matches('^[a-f0-9]{64}$')
+        && isAdmin()
+        && isValidLoginIndex(incoming(), idHash)
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(idHash) && isAdmin();
     }
   }
 }

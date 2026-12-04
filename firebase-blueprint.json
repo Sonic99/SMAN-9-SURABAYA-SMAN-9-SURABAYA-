@@ -50,6 +50,19 @@
         "homeLocked": {
           "type": "boolean"
         },
+        "loginEnabled": {
+          "type": "boolean",
+          "description": "Status aktif atau nonaktif akses masuk pegawai yang dikontrol Admin"
+        },
+        "tokenVersion": {
+          "type": "number",
+          "description": "Versi token masuk aktif untuk invalidasi sesi lama saat reset Admin"
+        },
+        "employeeId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Referensi ID dokumen master pegawai"
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -131,7 +144,25 @@
         },
         "tokenRequired": {
           "type": "boolean",
-          "description": "Menandakan pegawai wajib memasukkan token akses selain ID dan password saat masuk"
+          "description": "Menandakan pegawai wajib memasukkan token akses selain ID saat masuk"
+        },
+        "loginEnabled": {
+          "type": "boolean",
+          "description": "Kontrol Admin untuk mengaktifkan atau menonaktifkan akses masuk pegawai"
+        },
+        "disabledReason": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "Alasan penonaktifan akses masuk oleh Admin"
+        },
+        "tokenVersion": {
+          "type": "number",
+          "description": "Versi kredensial token aktif agar reset ID Pegawai yang sama selalu berhasil"
+        },
+        "lastResetBy": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "Email Admin yang terakhir mereset atau mengatur ulang akses masuk"
         },
         "createdAt": {
           "type": "string",
@@ -415,6 +446,37 @@
         }
       },
       "required": ["uid", "email", "createdAt"]
+    },
+    "LoginIndexEntry": {
+      "title": "LoginIndexEntry",
+      "description": "Indeks non-PII berbasis hash SHA-256 ID Pegawai untuk resolusi alias autentikasi versi terbaru dan status aktif/nonaktif login.",
+      "type": "object",
+      "properties": {
+        "idHash": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$",
+          "maxLength": 64
+        },
+        "authAlias": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "loginEnabled": {
+          "type": "boolean"
+        },
+        "disabledReason": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "tokenVersion": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["idHash", "authAlias", "loginEnabled", "disabledReason", "tokenVersion", "updatedAt"]
     }
   },
   "firestore": {
@@ -425,6 +487,10 @@
     "/employees/{empId}": {
       "schema": { "$ref": "#/entities/EmployeeRecord" },
       "description": "Master database pegawai yang dapat diunggah, disimpan, dan diamankan."
+    },
+    "/loginIndex/{idHash}": {
+      "schema": { "$ref": "#/entities/LoginIndexEntry" },
+      "description": "Pemetaan hash SHA-256 ID Pegawai ke alias autentikasi aktif serta status aktif/nonaktif login."
     },
     "/settings/{settingId}": {
       "schema": { "$ref": "#/entities/SchoolConfig" },

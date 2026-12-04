@@ -47,15 +47,16 @@ import {
   signInWithEmailPassword,
 } from './lib/firebase';
 import {
+  buildVersionedAuthAlias,
   calculateDistanceMeters,
   DEFAULT_EMBLEM_PATH,
   DEFAULT_PUBLIC_WEB_URL,
   DEFAULT_SCHOOL_CONFIG,
   DEFAULT_WORKCODE,
   evaluateAttendanceSchedule,
-  generateEmployeeIdEmail,
   getExpectedDepartureLabel,
   getWibTimeParts,
+  normalizeEmployeeIdUsername,
   normalizeLoginToken,
   resolveEmployeeIdAuthEmail,
   reverseGeocode,
@@ -69,6 +70,7 @@ import {
   BackupSnapshot,
   EmployeeRecord,
   GeoPositionState,
+  LoginIndexEntry,
   SchoolConfig,
   UnlockRequest,
   UserProfile,
@@ -228,8 +230,9 @@ export default function App() {
           if (user.email !== ADMIN_EMAIL || !user.emailVerified) {
             await signOut(auth);
             setAuthUser(null);
+            setProfile(null);
             setAuthError(
-              'Masuk lewat email/Google hanya untuk Admin sekolah. Pegawai wajib masuk menggunakan Username (ID Pegawai) dan Password (Token).'
+              'Akses masuk pegawai ini belum aktif atau sudah direset oleh Admin. Hubungi Admin Kepegawaian untuk mengaktifkan atau mereset Token Anda.'
             );
             return;
           }
@@ -245,10 +248,12 @@ export default function App() {
             homeLat: 0,
             homeLng: 0,
             homeLocked: false,
+            loginEnabled: true,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           };
           await setDoc(userRef, newProfile);
+          setProfile(newProfile);
         } else {
           const existingProfile = snap.data() as UserProfile;
           if (
@@ -258,14 +263,42 @@ export default function App() {
           ) {
             await signOut(auth);
             setAuthUser(null);
+            setProfile(null);
             setAuthError(
-              'Masuk pegawai lewat email telah dihapus. Silakan masuk menggunakan Username (ID Pegawai) dan Password (Token).'
+              'Masuk pegawai lewat email telah dinonaktifkan. Silakan masuk menggunakan Username (ID Pegawai) dan Password (Token).'
             );
             return;
           }
+          if (existingProfile.role !== 'admin' && existingProfile.loginEnabled === false) {
+            await signOut(auth);
+            setAuthUser(null);
+            setProfile(null);
+            setAuthError(
+              'Akses masuk akun Anda telah DINONAKTIFKAN oleh Admin Kepegawaian. Hubungi Admin untuk mengaktifkan kembali.'
+            );
+            return;
+          }
+          setProfile(existingProfile);
         }
       } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, `users/${user.uid}`);
+        if (!auth.currentUser) {
+          setAuthUser(null);
+          setProfile(null);
+        } else {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (msg.includes('offline') || msg.includes('network')) {
+            setAuthError(
+              'Koneksi ke server Firebase terganggu atau sedang offline. Periksa jaringan internet Anda lalu coba lagi.'
+            );
+          } else {
+            await signOut(auth);
+            setAuthUser(null);
+            setProfile(null);
+            setAuthError(
+              'Sesi autentikasi perlu diperbarui. Silakan masuk kembali menggunakan ID Pegawai dan Token.'
+            );
+          }
+        }
       } finally {
         setAuthReady(true);
       }
@@ -273,9 +306,16 @@ export default function App() {
     return () => unsub();
   }, []);
 
+  const hasVerifiedSession = Boolean(
+    authReady &&
+      authUser &&
+      (authUser.email === ADMIN_EMAIL ||
+        (profile !== null && profile.loginEnabled !== false))
+  );
+
   // Live School Config (Kop & Workcode) Subscription
   useEffect(() => {
-    if (!authReady || !authUser) return;
+    if (!hasVerifiedSession || !authUser) return;
     const unsub = onSnapshot(
       doc(db, 'settings', 'schoolConfig'),
       (snap) => {
@@ -311,30 +351,53 @@ export default function App() {
           });
         }
       },
-      (error) => handleFirestoreError(error, OperationType.GET, 'settings/schoolConfig')
+      (error) => {
+        if (!auth.currentUser) return;
+        handleFirestoreError(error, OperationType.GET, 'settings/schoolConfig');
+      }
     );
     return () => unsub();
-  }, [authReady, authUser]);
+  }, [hasVerifiedSession, authUser]);
 
-  // Live Profile Subscription
+  // Live Profile Subscription (also enforces instant logout if Admin disables or resets account)
   useEffect(() => {
     if (!authReady || !authUser) return;
     const path = `users/${authUser.uid}`;
     const unsub = onSnapshot(
       doc(db, 'users', authUser.uid),
       (snap) => {
-        if (snap.exists()) {
-          setProfile(snap.data() as UserProfile);
+        if (!snap.exists()) {
+          if (authUser.email !== ADMIN_EMAIL) {
+            void signOut(auth);
+            setProfile(null);
+            setAuthError(
+              'Akses masuk akun Anda telah direset atau dicabut oleh Admin. Silakan masuk ulang dengan ID Pegawai & Token terbaru.'
+            );
+          }
+          return;
         }
+        const liveProfile = snap.data() as UserProfile;
+        if (liveProfile.role !== 'admin' && liveProfile.loginEnabled === false) {
+          void signOut(auth);
+          setProfile(null);
+          setAuthError(
+            'Akses masuk akun Anda sedang DINONAKTIFKAN oleh Admin Kepegawaian.'
+          );
+          return;
+        }
+        setProfile(liveProfile);
       },
-      (error) => handleFirestoreError(error, OperationType.GET, path)
+      (error) => {
+        if (!auth.currentUser) return;
+        handleFirestoreError(error, OperationType.GET, path);
+      }
     );
     return () => unsub();
   }, [authReady, authUser]);
 
   // Live My Attendance Subscription
   useEffect(() => {
-    if (!authReady || !authUser) return;
+    if (!hasVerifiedSession || !authUser) return;
     setRecordsLoading(true);
     const q = query(collection(db, 'attendance'), where('uid', '==', authUser.uid));
     const unsub = onSnapshot(
@@ -344,14 +407,17 @@ export default function App() {
         setMyRecords(sortRecordsDesc(items));
         setRecordsLoading(false);
       },
-      (error) => handleFirestoreError(error, OperationType.LIST, 'attendance')
+      (error) => {
+        if (!auth.currentUser) return;
+        handleFirestoreError(error, OperationType.LIST, 'attendance');
+      }
     );
     return () => unsub();
-  }, [authReady, authUser]);
+  }, [hasVerifiedSession, authUser]);
 
   // Live Unlock Requests Subscription
   useEffect(() => {
-    if (!authReady || !authUser) return;
+    if (!hasVerifiedSession || !authUser) return;
     const isRootAdmin = authUser.email === ADMIN_EMAIL;
     const q = isRootAdmin
       ? collection(db, 'unlockRequests')
@@ -362,14 +428,17 @@ export default function App() {
       (snap) => {
         setUnlockRequests(snap.docs.map((d) => d.data() as UnlockRequest));
       },
-      (error) => handleFirestoreError(error, OperationType.LIST, 'unlockRequests')
+      (error) => {
+        if (!auth.currentUser) return;
+        handleFirestoreError(error, OperationType.LIST, 'unlockRequests');
+      }
     );
     return () => unsub();
-  }, [authReady, authUser]);
+  }, [hasVerifiedSession, authUser]);
 
   // Employees Subscription (Full for Admin, Own Email or AuthUID match for Staff)
   useEffect(() => {
-    if (!authReady || !authUser) return;
+    if (!hasVerifiedSession || !authUser) return;
     const isRootAdmin = authUser.email === ADMIN_EMAIL;
     const q = isRootAdmin
       ? collection(db, 'employees')
@@ -384,14 +453,17 @@ export default function App() {
         list.sort((a, b) => a.name.localeCompare(b.name));
         setEmployees(list);
       },
-      (error) => handleFirestoreError(error, OperationType.LIST, 'employees')
+      (error) => {
+        if (!auth.currentUser) return;
+        handleFirestoreError(error, OperationType.LIST, 'employees');
+      }
     );
     return () => unsub();
-  }, [authReady, authUser]);
+  }, [hasVerifiedSession, authUser]);
 
   // Admin-only full attendance & user directory subscriptions
   useEffect(() => {
-    if (!authReady || !authUser || authUser.email !== ADMIN_EMAIL) return;
+    if (!hasVerifiedSession || !authUser || authUser.email !== ADMIN_EMAIL) return;
 
     const unsubAllAtt = onSnapshot(
       collection(db, 'attendance'),
@@ -399,7 +471,10 @@ export default function App() {
         const items = snap.docs.map((d) => d.data() as AttendanceRecord);
         setAllRecords(sortRecordsDesc(items));
       },
-      (error) => handleFirestoreError(error, OperationType.LIST, 'attendance')
+      (error) => {
+        if (!auth.currentUser) return;
+        handleFirestoreError(error, OperationType.LIST, 'attendance');
+      }
     );
 
     const unsubAllUsers = onSnapshot(
@@ -407,22 +482,27 @@ export default function App() {
       (snap) => {
         setAllUsers(snap.docs.map((d) => d.data() as UserProfile));
       },
-      (error) => handleFirestoreError(error, OperationType.LIST, 'users')
+      (error) => {
+        if (!auth.currentUser) return;
+        handleFirestoreError(error, OperationType.LIST, 'users');
+      }
     );
 
     return () => {
       unsubAllAtt();
       unsubAllUsers();
     };
-  }, [authReady, authUser]);
+  }, [hasVerifiedSession, authUser]);
 
   // Auto-sync matching employee master record onto user profile if NIP is empty
   useEffect(() => {
     if (!authUser || !profile || employees.length === 0) return;
     if (profile.nip && profile.nip.trim().length > 0) return;
-    const match = employees.find(
-      (e) => e.email && e.email.toLowerCase() === (authUser.email || '').toLowerCase()
-    );
+    const match =
+      employees.find((e) => e.authUid && e.authUid === authUser.uid) ||
+      employees.find(
+        (e) => e.email && e.email.toLowerCase() === (authUser.email || '').toLowerCase()
+      );
     if (!match) return;
     const updates: Record<string, unknown> = {
       name: clampStr(match.name || profile.name, 100),
@@ -437,7 +517,9 @@ export default function App() {
       updates.homeLng = match.homeLng;
       updates.homeLocked = match.homeLocked;
     }
-    void updateDoc(doc(db, 'users', authUser.uid), updates);
+    void updateDoc(doc(db, 'users', authUser.uid), updates).catch(() => {
+      // Ignore non-critical background sync error
+    });
   }, [authUser, profile, employees]);
 
   // Geolocation fetcher
@@ -571,8 +653,9 @@ export default function App() {
       return;
     }
 
-    const internalAuthEmail = resolveEmployeeIdAuthEmail(rawEmployeeId);
-    if (!internalAuthEmail) {
+    const normalizedId = normalizeEmployeeIdUsername(rawEmployeeId);
+    const legacyAuthEmail = resolveEmployeeIdAuthEmail(rawEmployeeId);
+    if (!normalizedId || !legacyAuthEmail) {
       setAuthError('Format ID Pegawai tidak valid. Periksa kembali ID Pegawai / NIP Anda.');
       setAuthProviderDisabled(false);
       return;
@@ -590,10 +673,55 @@ export default function App() {
     setSigningInEmployee(true);
     isVerifyingLoginRef.current = true;
     try {
-      const cred = await signInWithEmailPassword(internalAuthEmail, cleanToken);
+      const idHash = await sha256Hex(normalizedId);
+      let authAliasToUse = legacyAuthEmail;
 
-      // Verify Firebase ID token & employee access token hash before admitting session
+      try {
+        const indexSnap = await getDoc(doc(db, 'loginIndex', idHash));
+        if (indexSnap.exists()) {
+          const idx = indexSnap.data() as LoginIndexEntry;
+          if (!idx.loginEnabled) {
+            setAuthError(
+              `Akses masuk untuk ID Pegawai "${rawEmployeeId}" sedang DINONAKTIFKAN oleh Admin${
+                idx.disabledReason ? ` (${idx.disabledReason})` : ''
+              }. Hubungi Admin Kepegawaian.`
+            );
+            return;
+          }
+          if (idx.authAlias) {
+            authAliasToUse = idx.authAlias;
+          }
+        }
+      } catch {
+        // Fallback to deterministic alias if loginIndex is not yet populated
+      }
+
+      const cred = await signInWithEmailPassword(authAliasToUse, cleanToken);
+
+      // Verify Firebase ID token & employee access status before admitting session
       await cred.user.getIdToken(true);
+
+      const userSnap = await getDoc(doc(db, 'users', cred.user.uid));
+      if (!userSnap.exists()) {
+        await signOut(auth);
+        setAuthUser(null);
+        setProfile(null);
+        setAuthError(
+          'Akun ID Pegawai ini belum aktif atau sudah direset oleh Admin. Hubungi Admin Kepegawaian.'
+        );
+        return;
+      }
+
+      const userData = userSnap.data() as UserProfile;
+      if (userData.role !== 'admin' && userData.loginEnabled === false) {
+        await signOut(auth);
+        setAuthUser(null);
+        setProfile(null);
+        setAuthError(
+          'Akses masuk akun Anda telah DINONAKTIFKAN oleh Admin Kepegawaian.'
+        );
+        return;
+      }
 
       const empQuery = query(
         collection(db, 'employees'),
@@ -602,11 +730,24 @@ export default function App() {
       const empSnap = await getDocs(empQuery);
       const empData = empSnap.docs[0]?.data() as EmployeeRecord | undefined;
 
+      if (empData?.loginEnabled === false) {
+        await signOut(auth);
+        setAuthUser(null);
+        setProfile(null);
+        setAuthError(
+          `Akses masuk akun Anda dinonaktifkan oleh Admin${
+            empData.disabledReason ? `: ${empData.disabledReason}` : '.'
+          }`
+        );
+        return;
+      }
+
       if (empData?.loginTokenHash) {
         const enteredHash = await sha256Hex(cleanToken);
         if (enteredHash !== empData.loginTokenHash) {
           await signOut(auth);
           setAuthUser(null);
+          setProfile(null);
           setAuthError(
             'Password (Token) tidak sesuai. Hubungi Admin Kepegawaian untuk cek atau reset token Anda.'
           );
@@ -614,17 +755,8 @@ export default function App() {
         }
       }
 
-      const userSnap = await getDoc(doc(db, 'users', cred.user.uid));
-      if (!userSnap.exists()) {
-        await signOut(auth);
-        setAuthUser(null);
-        setAuthError(
-          'Akun ID Pegawai ini belum diaktifkan oleh Admin e-Presensi SMAN 9 Surabaya.'
-        );
-        return;
-      }
-
       setLoginToken('');
+      setProfile(userData);
       setAuthUser(cred.user);
       setAuthReady(true);
     } catch (err) {
@@ -632,7 +764,7 @@ export default function App() {
       if (code === 'auth/operation-not-allowed') {
         setAuthProviderDisabled(true);
         setAuthError(
-          'Sistem autentikasi ID & Token belum diaktifkan di Firebase Console (Authentication → Sign-in method → Email/Password).'
+          'Autentikasi ID & Token belum aktif di Firebase Console (Authentication → Sign-in method → Email/Password).'
         );
       } else if (
         code === 'auth/invalid-credential' ||
@@ -640,8 +772,10 @@ export default function App() {
         code === 'auth/user-not-found'
       ) {
         setAuthError(
-          'Username (ID Pegawai) atau Password (Token) tidak cocok. Hubungi Admin untuk memeriksa atau mereset Token Anda.'
+          'Username (ID Pegawai) atau Password (Token) tidak cocok atau telah direset. Hubungi Admin Kepegawaian.'
         );
+      } else if (code === 'auth/user-disabled') {
+        setAuthError('Akun ini dinonaktifkan oleh Admin.');
       } else if (code === 'auth/too-many-requests') {
         setAuthError('Terlalu banyak percobaan login. Silakan tunggu beberapa saat.');
       } else {
@@ -892,6 +1026,43 @@ export default function App() {
           isSecured: sanitized.isSecured,
           updatedAt: serverTimestamp(),
         });
+
+        const oldNormalizedId = normalizeEmployeeIdUsername(existingData.nip || '');
+        const newNormalizedId = normalizeEmployeeIdUsername(sanitized.nip);
+        if (existingData.accountProvisioned && oldNormalizedId !== newNormalizedId) {
+          if (newNormalizedId && (sanitized.email || existingData.email)) {
+            const newHash = await sha256Hex(newNormalizedId);
+            await setDoc(doc(db, 'loginIndex', newHash), {
+              idHash: newHash,
+              authAlias: clampStr(sanitized.email || existingData.email, 160),
+              loginEnabled: existingData.loginEnabled ?? true,
+              disabledReason: existingData.disabledReason || '',
+              tokenVersion: Math.max(1, existingData.tokenVersion ?? 1),
+              updatedAt: serverTimestamp(),
+            });
+          }
+          if (oldNormalizedId) {
+            try {
+              await deleteDoc(doc(db, 'loginIndex', await sha256Hex(oldNormalizedId)));
+            } catch {
+              // Non-blocking cleanup
+            }
+          }
+          if (existingData.authUid) {
+            try {
+              await updateDoc(doc(db, 'users', existingData.authUid), {
+                nip: sanitized.nip,
+                name: sanitized.name,
+                unit: sanitized.jabatan,
+                workcode: sanitized.workcode,
+                updatedAt: serverTimestamp(),
+              });
+            } catch {
+              // Non-blocking
+            }
+          }
+        }
+
         setToastMsg({
           type: 'success',
           text: `Data pegawai ${sanitized.name} berhasil diperbarui.`,
@@ -991,24 +1162,30 @@ export default function App() {
     tokenAsPassword: string
   ): Promise<{ ok: boolean; email: string; error?: string; code?: string }> => {
     const cleanId = clampStr(targetEmployeeId || emp.nip, 40);
-    const cleanEmail =
-      resolveEmployeeIdAuthEmail(cleanId) || generateEmployeeIdEmail(emp.nip);
+    const normalizedId = normalizeEmployeeIdUsername(cleanId);
     const cleanToken = normalizeLoginToken(tokenAsPassword);
+    const nextVersion = Math.max(1, (emp.tokenVersion ?? 0) + 1);
+    const authAlias = buildVersionedAuthAlias(emp.id || normalizedId, nextVersion);
 
-    if (!isAdmin) {
-      return { ok: false, email: cleanEmail, error: 'Hanya Admin yang dapat membuat akun.' };
+    if (!isAdmin || !authUser) {
+      return { ok: false, email: authAlias, error: 'Hanya Admin yang dapat membuat akun.' };
     }
-    if (!cleanId || !cleanEmail) {
-      return { ok: false, email: cleanEmail, error: 'Username (ID Pegawai) wajib diisi dengan format yang valid.' };
+    if (!cleanId || !normalizedId) {
+      return {
+        ok: false,
+        email: authAlias,
+        error: 'Username (ID Pegawai) wajib diisi dengan format yang valid.',
+      };
     }
     if (cleanToken.length < 6) {
-      return { ok: false, email: cleanEmail, error: 'Password (Token) minimal 6 karakter.' };
+      return { ok: false, email: authAlias, error: 'Password (Token) minimal 6 karakter.' };
     }
 
     const tokenHash = await sha256Hex(cleanToken);
+    const idHash = await sha256Hex(normalizedId);
 
     try {
-      const { uid } = await provisionEmployeeEmailAuth(cleanEmail, cleanToken);
+      const { uid } = await provisionEmployeeEmailAuth(authAlias, cleanToken);
       const safeLat = Number.isFinite(emp.homeLat)
         ? Math.max(-90, Math.min(90, emp.homeLat))
         : 0;
@@ -1017,18 +1194,22 @@ export default function App() {
         : 0;
 
       await updateDoc(doc(db, 'employees', emp.id), {
-        email: cleanEmail,
+        email: authAlias,
         authUid: uid,
         accountProvisioned: true,
         loginTokenHash: tokenHash,
         tokenRequired: true,
+        loginEnabled: true,
+        disabledReason: '',
+        tokenVersion: nextVersion,
+        lastResetBy: clampStr(authUser.email || 'admin', 160),
         updatedAt: serverTimestamp(),
       });
 
       const profilePayload: UserProfile = {
         uid,
         name: clampStr(emp.name, 100),
-        email: cleanEmail,
+        email: authAlias,
         nip: cleanId,
         unit: clampStr(emp.jabatan || 'Guru / Pegawai', 80),
         workcode: clampStr(emp.workcode || DEFAULT_WORKCODE, 80),
@@ -1037,39 +1218,43 @@ export default function App() {
         homeLat: safeLat,
         homeLng: safeLng,
         homeLocked: Boolean(emp.homeLocked && (safeLat !== 0 || safeLng !== 0)),
+        loginEnabled: true,
+        tokenVersion: nextVersion,
+        employeeId: emp.id,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       };
       await setDoc(doc(db, 'users', uid), profilePayload);
 
-      return { ok: true, email: cleanEmail };
+      const indexPayload: LoginIndexEntry = {
+        idHash,
+        authAlias,
+        loginEnabled: true,
+        disabledReason: '',
+        tokenVersion: nextVersion,
+        updatedAt: serverTimestamp(),
+      };
+      await setDoc(doc(db, 'loginIndex', idHash), indexPayload);
+
+      return { ok: true, email: authAlias };
     } catch (err) {
       const code = (err as { code?: string })?.code || '';
       if (code === 'auth/operation-not-allowed') {
         return {
           ok: false,
           code,
-          email: cleanEmail,
+          email: authAlias,
           error:
-            'Provider autentikasi belum aktif di Firebase Console (Authentication → Sign-in method → Email/Password).',
-        };
-      }
-      if (code === 'auth/email-already-in-use') {
-        return {
-          ok: false,
-          code,
-          email: cleanEmail,
-          error:
-            'ID Pegawai tersebut sudah pernah didaftarkan. Gunakan menu Reset ID & Token di tab User Pegawai untuk menerbitkan Token baru.',
+            'Provider Email/Password belum aktif di Firebase Console (Authentication → Sign-in method → Email/Password).',
         };
       }
       if (code === 'auth/weak-password') {
-        return { ok: false, code, email: cleanEmail, error: 'Token terlalu pendek (minimal 6 karakter).' };
+        return { ok: false, code, email: authAlias, error: 'Token terlalu pendek (minimal 6 karakter).' };
       }
       return {
         ok: false,
         code,
-        email: cleanEmail,
+        email: authAlias,
         error: err instanceof Error ? err.message : 'Gagal membuat akun ID & Token pegawai.',
       };
     }
@@ -1102,13 +1287,101 @@ export default function App() {
     }
   };
 
+  const handleToggleEmployeeLoginEnabled = async (
+    emp: EmployeeRecord | null,
+    linkedUser: UserProfile | null,
+    enable: boolean,
+    reason: string = ''
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (!isAdmin || !authUser) {
+      return { ok: false, error: 'Hanya Admin yang dapat mengubah status akses masuk.' };
+    }
+    if (linkedUser?.role === 'admin' || linkedUser?.email === ADMIN_EMAIL) {
+      return { ok: false, error: 'Akun Admin utama tidak dapat dinonaktifkan.' };
+    }
+    const cleanReason = enable
+      ? ''
+      : clampStr(reason || 'Dinonaktifkan oleh Admin Kepegawaian', 160);
+    const activeNip = emp?.nip || linkedUser?.nip || '';
+    const normalizedId = normalizeEmployeeIdUsername(activeNip);
+    const activeAlias =
+      emp?.email ||
+      linkedUser?.email ||
+      (normalizedId ? resolveEmployeeIdAuthEmail(activeNip) : '');
+    const activeVersion = Math.max(1, emp?.tokenVersion ?? linkedUser?.tokenVersion ?? 1);
+
+    try {
+      if (emp) {
+        await updateDoc(doc(db, 'employees', emp.id), {
+          loginEnabled: enable,
+          disabledReason: cleanReason,
+          lastResetBy: clampStr(authUser.email || 'admin', 160),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      const targetUid = linkedUser?.uid || emp?.authUid;
+      if (targetUid) {
+        try {
+          await updateDoc(doc(db, 'users', targetUid), {
+            loginEnabled: enable,
+            updatedAt: serverTimestamp(),
+          });
+        } catch {
+          // User doc may not exist yet if unprovisioned
+        }
+      }
+
+      if (normalizedId && activeAlias) {
+        const idHash = await sha256Hex(normalizedId);
+        await setDoc(doc(db, 'loginIndex', idHash), {
+          idHash,
+          authAlias: clampStr(activeAlias, 160),
+          loginEnabled: enable,
+          disabledReason: cleanReason,
+          tokenVersion: activeVersion,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      setToastMsg({
+        type: 'success',
+        text: enable
+          ? `Akses masuk ${emp?.name || linkedUser?.name || activeNip} telah DIAKTIFKAN kembali.`
+          : `Akses masuk ${emp?.name || linkedUser?.name || activeNip} telah DINONAKTIFKAN.`,
+      });
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal memperbarui status akses masuk.',
+      };
+    }
+  };
+
+  const handleBulkToggleLoginEnabled = async (
+    rows: Array<{ emp: EmployeeRecord | null; user: UserProfile | null }>,
+    enable: boolean,
+    reason: string = ''
+  ): Promise<{ updated: number }> => {
+    if (!isAdmin || !authUser) return { updated: 0 };
+    let updated = 0;
+    for (const row of rows) {
+      if (row.user?.role === 'admin' || row.user?.email === ADMIN_EMAIL) continue;
+      const res = await handleToggleEmployeeLoginEnabled(row.emp, row.user, enable, reason);
+      if (res.ok) updated++;
+    }
+    return { updated };
+  };
+
   const handleAdminResetEmployeeCredentials = async (
     emp: EmployeeRecord | null,
     linkedUser: UserProfile | null,
     options: {
-      mode: 'update_id_only' | 'reset_id_and_token';
+      mode: 'update_id_only' | 'reset_id_and_token' | 'revoke_and_disable';
       newEmployeeId: string;
       newToken?: string;
+      disabledReason?: string;
       domain?: string;
     }
   ): Promise<{ ok: boolean; email: string; uid?: string; error?: string; code?: string }> => {
@@ -1121,24 +1394,81 @@ export default function App() {
       };
     }
     const cleanNewId = clampStr(rawId, 40);
-    const cleanEmail = clampStr(
-      resolveEmployeeIdAuthEmail(cleanNewId, options.domain),
-      160
-    );
+    const normalizedNewId = normalizeEmployeeIdUsername(cleanNewId);
 
     if (!isAdmin || !authUser) {
       return {
         ok: false,
-        email: cleanEmail,
-        error: 'Hanya Admin yang dapat mereset ID Pegawai dan Token.',
+        email: '',
+        error: 'Hanya Admin yang dapat mereset atau menonaktifkan akses masuk.',
       };
     }
-    if (!cleanNewId || !cleanEmail) {
-      return { ok: false, email: cleanEmail, error: 'Username (ID Pegawai) wajib diisi.' };
+    if (!cleanNewId || !normalizedNewId) {
+      return { ok: false, email: '', error: 'Username (ID Pegawai) wajib diisi.' };
     }
 
+    const oldNip = emp?.nip || linkedUser?.nip || '';
+    const normalizedOldId = normalizeEmployeeIdUsername(oldNip);
+    const newIdHash = await sha256Hex(normalizedNewId);
+
     try {
+      if (options.mode === 'revoke_and_disable') {
+        const cleanReason = clampStr(
+          options.disabledReason || 'Akses dicabut & dinonaktifkan oleh Admin',
+          160
+        );
+        const existingAlias =
+          emp?.email ||
+          linkedUser?.email ||
+          buildVersionedAuthAlias(emp?.id || normalizedNewId, (emp?.tokenVersion ?? 1) + 1, options.domain);
+        const targetVersion = Math.max(1, emp?.tokenVersion ?? linkedUser?.tokenVersion ?? 1);
+
+        if (emp) {
+          await updateDoc(doc(db, 'employees', emp.id), {
+            accountProvisioned: false,
+            loginTokenHash: '',
+            tokenRequired: false,
+            loginEnabled: false,
+            disabledReason: cleanReason,
+            lastResetBy: clampStr(authUser.email || 'admin', 160),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        const oldUid = linkedUser?.uid || emp?.authUid;
+        if (oldUid && oldUid !== authUser.uid && linkedUser?.role !== 'admin') {
+          try {
+            await deleteDoc(doc(db, 'users', oldUid));
+          } catch {
+            // Ignore if already removed
+          }
+        }
+        await setDoc(doc(db, 'loginIndex', newIdHash), {
+          idHash: newIdHash,
+          authAlias: clampStr(existingAlias, 160),
+          loginEnabled: false,
+          disabledReason: cleanReason,
+          tokenVersion: targetVersion,
+          updatedAt: serverTimestamp(),
+        });
+        if (normalizedOldId && normalizedOldId !== normalizedNewId) {
+          try {
+            await deleteDoc(doc(db, 'loginIndex', await sha256Hex(normalizedOldId)));
+          } catch {
+            // Non-blocking
+          }
+        }
+        return { ok: true, email: existingAlias };
+      }
+
       if (options.mode === 'update_id_only') {
+        const currentAlias =
+          emp?.email ||
+          linkedUser?.email ||
+          resolveEmployeeIdAuthEmail(cleanNewId, options.domain);
+        const currentVersion = Math.max(1, emp?.tokenVersion ?? linkedUser?.tokenVersion ?? 1);
+        const isActive = emp?.loginEnabled ?? linkedUser?.loginEnabled ?? true;
+        const currentReason = isActive ? '' : emp?.disabledReason || '';
+
         if (emp) {
           const nipChanged = cleanNewId !== emp.nip;
           if (nipChanged && emp.isSecured) {
@@ -1149,19 +1479,20 @@ export default function App() {
           }
           await updateDoc(doc(db, 'employees', emp.id), {
             ...(nipChanged ? { nip: cleanNewId } : {}),
-            email: cleanEmail,
+            email: currentAlias,
+            lastResetBy: clampStr(authUser.email || 'admin', 160),
             ...(nipChanged && emp.isSecured ? { isSecured: true } : {}),
             updatedAt: serverTimestamp(),
           });
         } else if (linkedUser) {
-          const newEmpId = `emp_${cleanNewId.replace(/[^a-zA-Z0-9_-]/g, '') || Date.now()}`;
+          const newEmpId = `emp_${normalizedNewId.replace(/[^a-zA-Z0-9_-]/g, '') || Date.now()}`;
           await setDoc(doc(db, 'employees', newEmpId), {
             id: newEmpId,
             nip: cleanNewId,
             name: clampStr(linkedUser.name || 'Pegawai SMAN 9', 100),
             jabatan: clampStr(linkedUser.unit || 'Guru / Pegawai', 80),
             golongan: '-',
-            email: cleanEmail,
+            email: currentAlias,
             workcode: clampStr(linkedUser.workcode || DEFAULT_WORKCODE, 80),
             homeAddress: clampStr(linkedUser.homeAddress || '', 260),
             homeLat: Number.isFinite(linkedUser.homeLat) ? linkedUser.homeLat : 0,
@@ -1170,20 +1501,59 @@ export default function App() {
             isSecured: true,
             authUid: linkedUser.uid,
             accountProvisioned: false,
+            loginEnabled: isActive,
+            disabledReason: currentReason,
+            tokenVersion: currentVersion,
+            lastResetBy: clampStr(authUser.email || 'admin', 160),
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
         }
-        return { ok: true, email: cleanEmail };
+
+        const targetUid = linkedUser?.uid || emp?.authUid;
+        if (targetUid && linkedUser?.role !== 'admin') {
+          try {
+            await updateDoc(doc(db, 'users', targetUid), {
+              nip: cleanNewId,
+              updatedAt: serverTimestamp(),
+            });
+          } catch {
+            // Non-blocking
+          }
+        }
+
+        await setDoc(doc(db, 'loginIndex', newIdHash), {
+          idHash: newIdHash,
+          authAlias: clampStr(currentAlias, 160),
+          loginEnabled: isActive,
+          disabledReason: currentReason,
+          tokenVersion: currentVersion,
+          updatedAt: serverTimestamp(),
+        });
+        if (normalizedOldId && normalizedOldId !== normalizedNewId) {
+          try {
+            await deleteDoc(doc(db, 'loginIndex', await sha256Hex(normalizedOldId)));
+          } catch {
+            // Non-blocking
+          }
+        }
+        return { ok: true, email: currentAlias };
       }
 
+      // mode === 'reset_id_and_token': keeps real ID Pegawai intact via versioned Auth alias!
       const cleanToken = normalizeLoginToken(options.newToken || '');
       if (cleanToken.length < 6) {
-        return { ok: false, email: cleanEmail, error: 'Password (Token) baru minimal 6 karakter.' };
+        return { ok: false, email: '', error: 'Password (Token) baru minimal 6 karakter.' };
       }
       const tokenHash = await sha256Hex(cleanToken);
+      const nextVersion = Math.max(1, (emp?.tokenVersion ?? linkedUser?.tokenVersion ?? 1) + 1);
+      const authAlias = buildVersionedAuthAlias(
+        emp?.id || normalizedNewId,
+        nextVersion,
+        options.domain
+      );
 
-      const { uid: newUid } = await provisionEmployeeEmailAuth(cleanEmail, cleanToken);
+      const { uid: newUid } = await provisionEmployeeEmailAuth(authAlias, cleanToken);
       const sourceLat = linkedUser?.homeLat ?? emp?.homeLat ?? 0;
       const sourceLng = linkedUser?.homeLng ?? emp?.homeLng ?? 0;
       const safeLat = Number.isFinite(sourceLat) ? Math.max(-90, Math.min(90, sourceLat)) : 0;
@@ -1195,11 +1565,13 @@ export default function App() {
       const safeName = clampStr(emp?.name || linkedUser?.name || 'Pegawai SMAN 9', 100);
       const safeUnit = clampStr(emp?.jabatan || linkedUser?.unit || 'Guru / Pegawai', 80);
       const safeWorkcode = clampStr(emp?.workcode || linkedUser?.workcode || DEFAULT_WORKCODE, 80);
+      const targetEmpId =
+        emp?.id || `emp_${normalizedNewId.replace(/[^a-zA-Z0-9_-]/g, '') || Date.now()}`;
 
       const profilePayload: UserProfile = {
         uid: newUid,
         name: safeName,
-        email: cleanEmail,
+        email: authAlias,
         nip: cleanNewId,
         unit: safeUnit,
         workcode: safeWorkcode,
@@ -1208,6 +1580,9 @@ export default function App() {
         homeLat: safeLat,
         homeLng: safeLng,
         homeLocked: safeLocked,
+        loginEnabled: true,
+        tokenVersion: nextVersion,
+        employeeId: targetEmpId,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       };
@@ -1223,23 +1598,26 @@ export default function App() {
         }
         await updateDoc(doc(db, 'employees', emp.id), {
           ...(nipChanged ? { nip: cleanNewId } : {}),
-          email: cleanEmail,
+          email: authAlias,
           authUid: newUid,
           accountProvisioned: true,
           tokenRequired: true,
           loginTokenHash: tokenHash,
+          loginEnabled: true,
+          disabledReason: '',
+          tokenVersion: nextVersion,
+          lastResetBy: clampStr(authUser.email || 'admin', 160),
           ...(nipChanged && emp.isSecured ? { isSecured: true } : {}),
           updatedAt: serverTimestamp(),
         });
       } else {
-        const newEmpId = `emp_${cleanNewId.replace(/[^a-zA-Z0-9_-]/g, '') || Date.now()}`;
-        await setDoc(doc(db, 'employees', newEmpId), {
-          id: newEmpId,
+        await setDoc(doc(db, 'employees', targetEmpId), {
+          id: targetEmpId,
           nip: cleanNewId,
           name: safeName,
           jabatan: safeUnit,
           golongan: '-',
-          email: cleanEmail,
+          email: authAlias,
           workcode: safeWorkcode,
           homeAddress: safeAddr,
           homeLat: safeLat,
@@ -1250,13 +1628,61 @@ export default function App() {
           accountProvisioned: true,
           tokenRequired: true,
           loginTokenHash: tokenHash,
+          loginEnabled: true,
+          disabledReason: '',
+          tokenVersion: nextVersion,
+          lastResetBy: clampStr(authUser.email || 'admin', 160),
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
       }
 
+      await setDoc(doc(db, 'loginIndex', newIdHash), {
+        idHash: newIdHash,
+        authAlias,
+        loginEnabled: true,
+        disabledReason: '',
+        tokenVersion: nextVersion,
+        updatedAt: serverTimestamp(),
+      });
+      if (normalizedOldId && normalizedOldId !== normalizedNewId) {
+        try {
+          await deleteDoc(doc(db, 'loginIndex', await sha256Hex(normalizedOldId)));
+        } catch {
+          // Non-blocking
+        }
+      }
+
       const oldUid = linkedUser?.uid || emp?.authUid;
       if (oldUid && oldUid !== newUid && oldUid !== authUser.uid && linkedUser?.role !== 'admin') {
+        // Re-link employee's past attendance and unlock requests to newUid so history is preserved
+        try {
+          const oldAttSnap = await getDocs(
+            query(collection(db, 'attendance'), where('uid', '==', oldUid))
+          );
+          if (!oldAttSnap.empty) {
+            for (let i = 0; i < oldAttSnap.docs.length; i += 400) {
+              const batch = writeBatch(db);
+              for (const d of oldAttSnap.docs.slice(i, i + 400)) {
+                batch.update(d.ref, { uid: newUid });
+              }
+              await batch.commit();
+            }
+          }
+          const oldReqSnap = await getDocs(
+            query(collection(db, 'unlockRequests'), where('uid', '==', oldUid))
+          );
+          if (!oldReqSnap.empty) {
+            const reqBatch = writeBatch(db);
+            for (const d of oldReqSnap.docs) {
+              reqBatch.update(d.ref, { uid: newUid, updatedAt: serverTimestamp() });
+            }
+            await reqBatch.commit();
+          }
+        } catch {
+          // Non-blocking history migration
+        }
+
         try {
           await deleteDoc(doc(db, 'users', oldUid));
         } catch {
@@ -1264,34 +1690,25 @@ export default function App() {
         }
       }
 
-      return { ok: true, email: cleanEmail, uid: newUid };
+      return { ok: true, email: authAlias, uid: newUid };
     } catch (err) {
       const code = (err as { code?: string })?.code || '';
       if (code === 'auth/operation-not-allowed') {
         return {
           ok: false,
           code,
-          email: cleanEmail,
+          email: '',
           error:
-            'Provider autentikasi belum aktif di Firebase Console (Authentication → Sign-in method → Email/Password).',
-        };
-      }
-      if (code === 'auth/email-already-in-use') {
-        return {
-          ok: false,
-          code,
-          email: cleanEmail,
-          error:
-            'ID Pegawai tersebut sudah aktif sebelumnya di Auth. Gunakan ID reset unik (misal tambahkan .r1 pada ID Pegawai) lalu tetapkan Token baru.',
+            'Provider Email/Password belum aktif di Firebase Console (Authentication → Sign-in method → Email/Password).',
         };
       }
       if (code === 'auth/weak-password') {
-        return { ok: false, code, email: cleanEmail, error: 'Token terlalu pendek (min. 6 karakter).' };
+        return { ok: false, code, email: '', error: 'Token terlalu pendek (min. 6 karakter).' };
       }
       return {
         ok: false,
         code,
-        email: cleanEmail,
+        email: '',
         error: err instanceof Error ? err.message : 'Gagal mereset ID & Token pegawai.',
       };
     }
@@ -1559,8 +1976,8 @@ export default function App() {
                 {authProviderDisabled && (
                   <div className="pt-1.5 border-t border-red-200/80 text-[11px] text-red-900 space-y-1.5">
                     <p>
-                      Admin sekolah perlu mengaktifkan metode <strong>Email/Password</strong> satu
-                      kali saja di Firebase Console:
+                      <strong>Khusus Admin:</strong> Aktifkan metode <strong>Email/Password</strong>{' '}
+                      satu kali saja di Firebase Console agar login ID Pegawai &amp; Token berfungsi:
                     </p>
                     <ol className="list-decimal list-inside space-y-0.5 text-red-800">
                       <li>Buka halaman Sign-in providers Firebase Console di bawah.</li>
@@ -1576,7 +1993,7 @@ export default function App() {
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 font-semibold text-white bg-red-700 hover:bg-red-800 rounded-md transition-colors whitespace-nowrap shrink-0"
                     >
                       <ExternalLink className="w-3 h-3" />
-                      <span>Buka Pengaturan Sign-in Firebase Console</span>
+                      <span>Khusus Admin: Pengaturan Sign-in Firebase Console</span>
                     </a>
                   </div>
                 )}
@@ -1990,6 +2407,8 @@ export default function App() {
             onDeleteEmployee={handleDeleteEmployee}
             onProvisionEmployeeAccount={handleProvisionEmployeeAccount}
             onBatchAssignEmailsOnly={handleBatchAssignEmailsOnly}
+            onToggleEmployeeLoginEnabled={handleToggleEmployeeLoginEnabled}
+            onBulkToggleLoginEnabled={handleBulkToggleLoginEnabled}
             onAdminResetEmployeeCredentials={handleAdminResetEmployeeCredentials}
           />
         )}

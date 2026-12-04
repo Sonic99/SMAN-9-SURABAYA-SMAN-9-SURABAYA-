@@ -1,6 +1,7 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Ban,
   CheckCircle2,
   Copy,
   Download,
@@ -11,10 +12,12 @@ import {
   Lock,
   Pencil,
   Plus,
+  Power,
   RefreshCw,
   RotateCcw,
   Search,
   ShieldCheck,
+  ShieldOff,
   Trash2,
   Unlock,
   Upload,
@@ -56,13 +59,25 @@ interface EmployeeDbPanelProps {
   onBatchAssignEmailsOnly: (
     updates: Array<{ id: string; email: string }>
   ) => Promise<{ updated: number }>;
+  onToggleEmployeeLoginEnabled: (
+    emp: EmployeeRecord | null,
+    linkedUser: UserProfile | null,
+    enable: boolean,
+    reason?: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  onBulkToggleLoginEnabled: (
+    rows: Array<{ emp: EmployeeRecord | null; user: UserProfile | null }>,
+    enable: boolean,
+    reason?: string
+  ) => Promise<{ updated: number }>;
   onAdminResetEmployeeCredentials: (
     emp: EmployeeRecord | null,
     linkedUser: UserProfile | null,
     options: {
-      mode: 'update_id_only' | 'reset_id_and_token';
+      mode: 'update_id_only' | 'reset_id_and_token' | 'revoke_and_disable';
       newEmployeeId: string;
       newToken?: string;
+      disabledReason?: string;
       domain?: string;
     }
   ) => Promise<{ ok: boolean; email: string; uid?: string; error?: string; code?: string }>;
@@ -79,7 +94,10 @@ interface UnifiedEmployeeUserRow {
   username: string;
   uid: string;
   role: 'admin' | 'staff';
-  statusType: 'id_token_active' | 'admin_account' | 'unprovisioned';
+  statusType: 'id_token_active' | 'disabled' | 'admin_account' | 'unprovisioned';
+  loginEnabled: boolean;
+  disabledReason: string;
+  tokenVersion: number;
   homeLocked: boolean;
   tokenRequired: boolean;
   hasTokenHash: boolean;
@@ -131,6 +149,8 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
   onDeleteEmployee,
   onProvisionEmployeeAccount,
   onBatchAssignEmailsOnly,
+  onToggleEmployeeLoginEnabled,
+  onBulkToggleLoginEnabled,
   onAdminResetEmployeeCredentials,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -138,7 +158,7 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
   const [search, setSearch] = useState('');
   const [userSearch, setUserSearch] = useState('');
   const [userStatusFilter, setUserStatusFilter] = useState<
-    'all' | 'id_token_active' | 'admin_account' | 'unprovisioned'
+    'all' | 'id_token_active' | 'disabled' | 'admin_account' | 'unprovisioned'
   >('all');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [pendingUpload, setPendingUpload] = useState<
@@ -218,8 +238,11 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
   const [resetTarget, setResetTarget] = useState<UnifiedEmployeeUserRow | null>(null);
   const [resetEmployeeIdInput, setResetEmployeeIdInput] = useState('');
   const [resetTokenInput, setResetTokenInput] = useState(() => generateEmployeeLoginToken());
+  const [resetDisabledReason, setResetDisabledReason] = useState('');
   const [showResetToken, setShowResetToken] = useState(true);
   const [resettingUser, setResettingUser] = useState(false);
+  const [togglingRowKey, setTogglingRowKey] = useState<string | null>(null);
+  const [bulkToggling, setBulkToggling] = useState(false);
   const [resetFeedback, setResetFeedback] = useState<{
     ok: boolean;
     message: string;
@@ -262,13 +285,22 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
       }
 
       const activeEmail = emp.email || matchedUser?.email || '';
-      const statusType: UnifiedEmployeeUserRow['statusType'] = emp.accountProvisioned
-        ? 'id_token_active'
-        : matchedUser?.role === 'admin'
-        ? 'admin_account'
-        : 'unprovisioned';
-      const idUsername =
-        normalizeEmployeeIdUsername(emp.nip) || extractUsernameFromEmail(activeEmail);
+      const role: 'admin' | 'staff' = matchedUser?.role === 'admin' ? 'admin' : 'staff';
+      const loginEnabled =
+        role === 'admin' ? true : (emp.loginEnabled ?? matchedUser?.loginEnabled ?? true);
+      const disabledReason = emp.disabledReason || '';
+      const tokenVersion = Math.max(0, emp.tokenVersion ?? matchedUser?.tokenVersion ?? 0);
+      const statusType: UnifiedEmployeeUserRow['statusType'] =
+        role === 'admin'
+          ? 'admin_account'
+          : !loginEnabled
+          ? 'disabled'
+          : emp.accountProvisioned
+          ? 'id_token_active'
+          : 'unprovisioned';
+      const safeFallbackEmailUser =
+        activeEmail && !activeEmail.startsWith('id.') ? extractUsernameFromEmail(activeEmail) : '';
+      const idUsername = normalizeEmployeeIdUsername(emp.nip) || safeFallbackEmailUser;
 
       rows.push({
         key: `emp_${emp.id}`,
@@ -280,8 +312,11 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
         email: activeEmail,
         username: idUsername,
         uid: emp.authUid || matchedUser?.uid || '',
-        role: matchedUser?.role || 'staff',
+        role,
         statusType,
+        loginEnabled,
+        disabledReason,
+        tokenVersion,
         homeLocked: Boolean(matchedUser?.homeLocked ?? emp.homeLocked),
         tokenRequired: Boolean(emp.tokenRequired),
         hasTokenHash: Boolean(emp.loginTokenHash),
@@ -290,6 +325,9 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
 
     for (const u of allUsers) {
       if (matchedUserUids.has(u.uid)) continue;
+      const loginEnabled = u.role === 'admin' ? true : (u.loginEnabled ?? true);
+      const safeFallbackEmailUser =
+        u.email && !u.email.startsWith('id.') ? extractUsernameFromEmail(u.email) : '';
       rows.push({
         key: `user_${u.uid}`,
         emp: null,
@@ -298,10 +336,14 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
         nip: u.nip || '-',
         unit: u.unit || '-',
         email: u.email || '',
-        username: normalizeEmployeeIdUsername(u.nip || '') || extractUsernameFromEmail(u.email || ''),
+        username: normalizeEmployeeIdUsername(u.nip || '') || safeFallbackEmailUser,
         uid: u.uid,
         role: u.role,
-        statusType: u.role === 'admin' ? 'admin_account' : 'unprovisioned',
+        statusType:
+          u.role === 'admin' ? 'admin_account' : !loginEnabled ? 'disabled' : 'unprovisioned',
+        loginEnabled,
+        disabledReason: '',
+        tokenVersion: Math.max(0, u.tokenVersion ?? 0),
         homeLocked: Boolean(u.homeLocked),
         tokenRequired: false,
         hasTokenHash: false,
@@ -605,8 +647,11 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
     const safeLat = Number.isFinite(latNum) ? Math.max(-90, Math.min(90, latNum)) : 0;
     const safeLng = Number.isFinite(lngNum) ? Math.max(-180, Math.min(180, lngNum)) : 0;
 
+    const existingAlias = editEmail.trim().slice(0, 160);
     const internalEmail =
-      generateEmployeeIdEmail(cleanNip, undefined, emailDomain) || editEmail.trim().slice(0, 160);
+      editTarget.accountProvisioned && existingAlias.includes('@')
+        ? existingAlias
+        : generateEmployeeIdEmail(cleanNip, undefined, emailDomain) || existingAlias;
 
     const updatedPayload: Omit<EmployeeRecord, 'createdAt' | 'updatedAt'> = {
       id: editTarget.id,
@@ -762,7 +807,7 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
       results.push({
         nip: emp.nip,
         name: emp.name,
-        usernameId: extractUsernameFromEmail(res.email) || usernameId,
+        usernameId,
         token: empToken,
         status: res.ok ? 'Berhasil' : 'Gagal',
         note: res.error,
@@ -789,6 +834,7 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
       row.nip && row.nip !== '-' ? row.nip : row.username || ''
     );
     setResetTokenInput(generateEmployeeLoginToken());
+    setResetDisabledReason(row.disabledReason || '');
     setResetFeedback(null);
   };
 
@@ -802,7 +848,61 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
     }
   };
 
-  const handleExecuteReset = async (mode: 'update_id_only' | 'reset_id_and_token') => {
+  const handleToggleRowLogin = async (row: UnifiedEmployeeUserRow, enable: boolean) => {
+    if (!isAdmin || row.role === 'admin') return;
+    setTogglingRowKey(row.key);
+    try {
+      const reason = enable ? '' : 'Dinonaktifkan oleh Admin Kepegawaian';
+      const res = await onToggleEmployeeLoginEnabled(row.emp, row.user, enable, reason);
+      if (!res.ok && res.error) {
+        setFeedback(res.error);
+      } else if (resetTarget?.key === row.key) {
+        setResetTarget((prev) =>
+          prev
+            ? {
+                ...prev,
+                loginEnabled: enable,
+                disabledReason: reason,
+                statusType: !enable
+                  ? 'disabled'
+                  : prev.emp?.accountProvisioned
+                  ? 'id_token_active'
+                  : 'unprovisioned',
+              }
+            : prev
+        );
+      }
+    } finally {
+      setTogglingRowKey(null);
+    }
+  };
+
+  const handleBulkToggleAllStaff = async (enable: boolean) => {
+    if (!isAdmin) return;
+    const targets = unifiedUsers.filter(
+      (u) => u.role !== 'admin' && u.loginEnabled !== enable
+    );
+    if (targets.length === 0) return;
+    setBulkToggling(true);
+    try {
+      const res = await onBulkToggleLoginEnabled(
+        targets.map((t) => ({ emp: t.emp, user: t.user })),
+        enable,
+        enable ? '' : 'Dinonaktifkan massal oleh Admin Kepegawaian'
+      );
+      setFeedback(
+        enable
+          ? `${res.updated} akun pegawai berhasil DIAKTIFKAN kembali.`
+          : `${res.updated} akun pegawai berhasil DINONAKTIFKAN.`
+      );
+    } finally {
+      setBulkToggling(false);
+    }
+  };
+
+  const handleExecuteReset = async (
+    mode: 'update_id_only' | 'reset_id_and_token' | 'revoke_and_disable'
+  ) => {
     if (!resetTarget || !isAdmin) return;
     const rawId = resetEmployeeIdInput.trim();
     if (!rawId) {
@@ -836,12 +936,23 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
         mode,
         newEmployeeId: rawId,
         newToken: cleanToken,
+        disabledReason: resetDisabledReason.trim(),
         domain: emailDomain,
       });
 
       if (res.ok) {
-        const nextUsername =
-          extractUsernameFromEmail(res.email) || normalizeEmployeeIdUsername(rawId);
+        const nextUsername = normalizeEmployeeIdUsername(rawId);
+        const nextVersion =
+          mode === 'reset_id_and_token'
+            ? Math.max(1, resetTarget.tokenVersion + 1)
+            : resetTarget.tokenVersion;
+        const appliedReason =
+          mode === 'revoke_and_disable'
+            ? resetDisabledReason.trim() || 'Akses dicabut & dinonaktifkan oleh Admin'
+            : mode === 'reset_id_and_token'
+            ? ''
+            : resetTarget.disabledReason;
+
         setResetTarget((prev) =>
           prev
             ? {
@@ -849,32 +960,63 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
                 nip: rawId,
                 email: res.email || prev.email,
                 username: nextUsername,
-                uid: res.uid || prev.uid,
-                statusType: mode === 'reset_id_and_token' ? 'id_token_active' : prev.statusType,
-                tokenRequired: mode === 'reset_id_and_token' ? true : prev.tokenRequired,
-                hasTokenHash: mode === 'reset_id_and_token' ? true : prev.hasTokenHash,
+                uid: mode === 'revoke_and_disable' ? '' : res.uid || prev.uid,
+                loginEnabled:
+                  mode === 'revoke_and_disable'
+                    ? false
+                    : mode === 'reset_id_and_token'
+                    ? true
+                    : prev.loginEnabled,
+                disabledReason: appliedReason,
+                tokenVersion: nextVersion,
+                statusType:
+                  mode === 'revoke_and_disable'
+                    ? 'disabled'
+                    : mode === 'reset_id_and_token'
+                    ? 'id_token_active'
+                    : prev.statusType,
+                tokenRequired:
+                  mode === 'revoke_and_disable'
+                    ? false
+                    : mode === 'reset_id_and_token'
+                    ? true
+                    : prev.tokenRequired,
+                hasTokenHash:
+                  mode === 'revoke_and_disable'
+                    ? false
+                    : mode === 'reset_id_and_token'
+                    ? true
+                    : prev.hasTokenHash,
               }
             : prev
         );
+
         if (mode === 'reset_id_and_token') {
+          setResetDisabledReason('');
           setResetFeedback({
             ok: true,
             message:
-              'Username (ID Pegawai) dan Password (Token) baru berhasil ditetapkan oleh Admin. Bagikan kredensial berikut kepada pegawai.',
+              'Token baru berhasil diterbitkan pada ID Pegawai yang sama. Sesi lama telah dicabut dan riwayat presensi tetap terjaga.',
             usernameId: nextUsername,
             token: cleanToken,
+          });
+        } else if (mode === 'revoke_and_disable') {
+          setResetFeedback({
+            ok: true,
+            message:
+              'Akses masuk pegawai berhasil DICABUT dan DINONAKTIFKAN. Pegawai tidak dapat masuk sebelum diaktifkan/reset ulang oleh Admin.',
           });
         } else {
           setResetFeedback({
             ok: true,
-            message: 'Username (ID Pegawai) berhasil diperbarui di database.',
+            message: 'Username (ID Pegawai) berhasil diperbarui di database & indeks login.',
             usernameId: nextUsername,
           });
         }
       } else {
         setResetFeedback({
           ok: false,
-          message: res.error || 'Gagal mereset ID & Token pegawai.',
+          message: res.error || 'Gagal memproses kontrol akses & reset pegawai.',
           providerDisabled:
             res.code === 'auth/operation-not-allowed' ||
             Boolean(res.error?.includes('Sign-in method')),
@@ -1034,7 +1176,7 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
           >
             <Users className="w-3.5 h-3.5" />
             <span className="tabular-nums">
-              User Pegawai &amp; Reset Akun ({unifiedUsers.length})
+              User Pegawai &amp; Kontrol Masuk ({unifiedUsers.length})
             </span>
           </button>
         </div>
@@ -1311,12 +1453,12 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
         )}
       </div>
 
-      {/* Directory View Switch: Master Pegawai OR User Pegawai & Reset Akun */}
+      {/* Directory View Switch: Master Pegawai OR User Pegawai & Kontrol Masuk */}
       {subTab === 'users' && (
         <div className="space-y-4">
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+          <div className="grid grid-cols-2 md:grid-cols-5 gap-3 text-xs">
             <div className="bg-white border border-slate-200 rounded-xl p-4">
-              <p className="text-slate-500">Total User Pegawai</p>
+              <p className="text-slate-500">Total User</p>
               <p className="text-xl font-bold text-slate-900 font-mono tabular-nums mt-1">
                 {unifiedUsers.length}
               </p>
@@ -1325,6 +1467,12 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
               <p className="text-slate-500">Login ID &amp; Token Aktif</p>
               <p className="text-xl font-bold text-emerald-700 font-mono tabular-nums mt-1">
                 {unifiedUsers.filter((u) => u.statusType === 'id_token_active').length}
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-4">
+              <p className="text-slate-500">Dinonaktifkan Admin</p>
+              <p className="text-xl font-bold text-red-700 font-mono tabular-nums mt-1">
+                {unifiedUsers.filter((u) => u.statusType === 'disabled').length}
               </p>
             </div>
             <div className="bg-white border border-slate-200 rounded-xl p-4">
@@ -1344,7 +1492,7 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
           <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
             <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-2.5 flex-1">
-                <div className="relative min-w-[240px] flex-1 max-w-sm">
+                <div className="relative min-w-[220px] flex-1 max-w-sm">
                   <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
                     type="text"
@@ -1361,6 +1509,7 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
                       e.target.value as
                         | 'all'
                         | 'id_token_active'
+                        | 'disabled'
                         | 'admin_account'
                         | 'unprovisioned'
                     )
@@ -1369,14 +1518,36 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
                 >
                   <option value="all">Semua Status Akun</option>
                   <option value="id_token_active">ID Pegawai &amp; Token Aktif</option>
+                  <option value="disabled">Dinonaktifkan Admin</option>
                   <option value="admin_account">Admin Sekolah</option>
                   <option value="unprovisioned">Belum Aktivasi Token</option>
                 </select>
               </div>
-              <p className="text-[11px] text-slate-500">
-                Pegawai masuk wajib memakai <strong>Username: ID Pegawai</strong> &amp;{' '}
-                <strong>Password: Token</strong> (login email dinonaktifkan).
-              </p>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {unifiedUsers.some((u) => u.role !== 'admin' && u.loginEnabled) && (
+                  <button
+                    type="button"
+                    disabled={bulkToggling}
+                    onClick={() => void handleBulkToggleAllStaff(false)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded-lg transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+                  >
+                    <Ban className="w-3.5 h-3.5" />
+                    <span>{bulkToggling ? 'Memproses...' : 'Nonaktifkan Semua Pegawai'}</span>
+                  </button>
+                )}
+                {unifiedUsers.some((u) => u.role !== 'admin' && !u.loginEnabled) && (
+                  <button
+                    type="button"
+                    disabled={bulkToggling}
+                    onClick={() => void handleBulkToggleAllStaff(true)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+                  >
+                    <Power className="w-3.5 h-3.5" />
+                    <span>{bulkToggling ? 'Memproses...' : 'Aktifkan Semua Pegawai'}</span>
+                  </button>
+                )}
+              </div>
             </div>
 
             {filteredUnifiedUsers.length === 0 ? (
@@ -1390,14 +1561,21 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
                     <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold text-slate-600">
                       <th className="py-2.5 px-4">Pegawai &amp; Unit</th>
                       <th className="py-2.5 px-4">Username (ID Pegawai)</th>
-                      <th className="py-2.5 px-4">Status Login &amp; Token</th>
+                      <th className="py-2.5 px-4">Status Akses &amp; Token</th>
                       <th className="py-2.5 px-4">Titik WFH</th>
-                      <th className="py-2.5 px-4 text-right">Reset &amp; Aksi Admin</th>
+                      <th className="py-2.5 px-4 text-right">Kontrol &amp; Reset Admin</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 text-xs">
                     {filteredUnifiedUsers.map((row) => (
-                      <tr key={row.key} className="hover:bg-slate-50/70">
+                      <tr
+                        key={row.key}
+                        className={
+                          row.statusType === 'disabled'
+                            ? 'bg-red-50/40 hover:bg-red-50/70'
+                            : 'hover:bg-slate-50/70'
+                        }
+                      >
                         <td className="py-2.5 px-4">
                           <p className="font-medium text-slate-900">
                             {row.name}
@@ -1445,8 +1623,21 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
                         <td className="py-2.5 px-4 whitespace-nowrap">
                           {row.statusType === 'id_token_active' && (
                             <p className="font-medium text-emerald-700">
-                              Login ID &amp; Token Aktif
+                              Akses Aktif (ID &amp; Token)
                             </p>
+                          )}
+                          {row.statusType === 'disabled' && (
+                            <div>
+                              <p className="font-semibold text-red-700 inline-flex items-center gap-1">
+                                <ShieldOff className="w-3.5 h-3.5" />
+                                <span>Dinonaktifkan Admin</span>
+                              </p>
+                              {row.disabledReason && (
+                                <p className="text-[10px] text-red-600 max-w-[200px] truncate">
+                                  {row.disabledReason}
+                                </p>
+                              )}
+                            </div>
                           )}
                           {row.statusType === 'admin_account' && (
                             <p className="font-medium text-blue-700">
@@ -1462,7 +1653,7 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
                             }`}
                           >
                             {row.hasTokenHash
-                              ? 'Password Token Terverifikasi'
+                              ? `Token Terverifikasi${row.tokenVersion > 0 ? ` · v${row.tokenVersion}` : ''}`
                               : 'Token Belum Ditetapkan'}
                           </p>
                           <p className="text-[11px] font-mono text-slate-400">
@@ -1483,14 +1674,42 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
                           )}
                         </td>
                         <td className="py-2.5 px-4 text-right whitespace-nowrap">
-                          <button
-                            type="button"
-                            onClick={() => openResetModal(row)}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
-                          >
-                            <RotateCcw className="w-3.5 h-3.5" />
-                            <span>Reset ID &amp; Token</span>
-                          </button>
+                          <div className="inline-flex items-center justify-end gap-2">
+                            {row.role !== 'admin' && (
+                              <button
+                                type="button"
+                                disabled={togglingRowKey === row.key}
+                                onClick={() => void handleToggleRowLogin(row, !row.loginEnabled)}
+                                className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 ${
+                                  row.loginEnabled
+                                    ? 'text-red-700 bg-red-50 hover:bg-red-100 border-red-200'
+                                    : 'text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border-emerald-200'
+                                }`}
+                              >
+                                {row.loginEnabled ? (
+                                  <>
+                                    <Ban className="w-3.5 h-3.5" />
+                                    <span>
+                                      {togglingRowKey === row.key ? '...' : 'Nonaktifkan'}
+                                    </span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Power className="w-3.5 h-3.5" />
+                                    <span>{togglingRowKey === row.key ? '...' : 'Aktifkan'}</span>
+                                  </>
+                                )}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => openResetModal(row)}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" />
+                              <span>Kontrol &amp; Reset</span>
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     ))}
@@ -1555,10 +1774,16 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
                       <p className="font-medium text-slate-900">{emp.name}</p>
                       <p className="text-slate-500 font-mono text-[11px]">
                         Username: {normalizeEmployeeIdUsername(emp.nip) || '-'}
-                        {emp.accountProvisioned && (
-                          <span className="ml-2 font-sans text-emerald-700 font-medium">
-                            · Login ID &amp; Token Aktif
+                        {emp.loginEnabled === false ? (
+                          <span className="ml-2 font-sans text-red-700 font-semibold">
+                            · Akses Dinonaktifkan
                           </span>
+                        ) : (
+                          emp.accountProvisioned && (
+                            <span className="ml-2 font-sans text-emerald-700 font-medium">
+                              · Login ID &amp; Token Aktif
+                            </span>
+                          )
                         )}
                       </p>
                     </td>
@@ -2139,11 +2364,11 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
             <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-4">
               <div>
                 <h3 className="text-sm font-semibold text-slate-900">
-                  Reset Username (ID Pegawai) &amp; Password (Token)
+                  Kontrol Penuh Masuk &amp; Reset Admin
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Lihat ID Pegawai aktif atau terbitkan Token masuk baru sebagai password bagi
-                  pegawai.
+                  Kelola status akses masuk, nonaktifkan sementara/permanen, atau terbitkan Token
+                  baru pada ID Pegawai yang sama.
                 </p>
               </div>
               <button
@@ -2151,7 +2376,7 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
                 disabled={resettingUser}
                 onClick={() => setResetTarget(null)}
                 className="p-1.5 text-slate-400 hover:text-slate-800 rounded-lg"
-                aria-label="Tutup modal reset"
+                aria-label="Tutup modal kontrol reset"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -2159,48 +2384,91 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
 
             <div className="p-5 space-y-4 text-xs overflow-y-auto">
               {/* Current Account Identity */}
-              <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 space-y-2">
+              <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 space-y-2.5">
                 <div className="flex flex-wrap items-start justify-between gap-2">
                   <div>
                     <p className="font-semibold text-slate-900 text-sm">{resetTarget.name}</p>
                     <p className="text-slate-500 text-[11px]">{resetTarget.unit}</p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void handleCopyText(
-                        `Nama: ${resetTarget.name}\nUsername (ID Pegawai): ${resetTarget.username}`,
-                        'modal_curr'
-                      )
-                    }
-                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-md whitespace-nowrap shrink-0"
-                  >
-                    <Copy className="w-3 h-3" />
-                    <span>
-                      {copiedKey === 'modal_curr' ? 'Tersalin' : 'Salin ID Pegawai'}
-                    </span>
-                  </button>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {resetTarget.role !== 'admin' && (
+                      <button
+                        type="button"
+                        disabled={togglingRowKey === resetTarget.key || resettingUser}
+                        onClick={() =>
+                          void handleToggleRowLogin(resetTarget, !resetTarget.loginEnabled)
+                        }
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-md border whitespace-nowrap shrink-0 disabled:opacity-50 ${
+                          resetTarget.loginEnabled
+                            ? 'text-red-700 bg-red-50 hover:bg-red-100 border-red-200'
+                            : 'text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border-emerald-200'
+                        }`}
+                      >
+                        {resetTarget.loginEnabled ? (
+                          <>
+                            <Ban className="w-3 h-3" />
+                            <span>Nonaktifkan Sementara</span>
+                          </>
+                        ) : (
+                          <>
+                            <Power className="w-3 h-3" />
+                            <span>Aktifkan Kembali</span>
+                          </>
+                        )}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleCopyText(
+                          `Nama: ${resetTarget.name}\nUsername (ID Pegawai): ${resetTarget.username}`,
+                          'modal_curr'
+                        )
+                      }
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-md whitespace-nowrap shrink-0"
+                    >
+                      <Copy className="w-3 h-3" />
+                      <span>
+                        {copiedKey === 'modal_curr' ? 'Tersalin' : 'Salin ID'}
+                      </span>
+                    </button>
+                  </div>
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2 border-t border-slate-200/80 text-[11px]">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-2 border-t border-slate-200/80 text-[11px]">
                   <div>
-                    <span className="text-slate-500">Username (ID Pegawai) Aktif:</span>
+                    <span className="text-slate-500">ID Pegawai Aktif:</span>
                     <p className="font-mono font-semibold text-slate-900 tabular-nums">
-                      {resetTarget.username}
+                      {resetTarget.username || '-'}
                     </p>
                   </div>
                   <div>
-                    <span className="text-slate-500">Status Token Masuk:</span>
+                    <span className="text-slate-500">Status Akses Masuk:</span>
+                    <p
+                      className={`font-semibold ${
+                        resetTarget.loginEnabled ? 'text-emerald-700' : 'text-red-700'
+                      }`}
+                    >
+                      {resetTarget.loginEnabled ? 'Aktif Diizinkan' : 'Dinonaktifkan Admin'}
+                    </p>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">Status Token:</span>
                     <p
                       className={`font-semibold ${
                         resetTarget.hasTokenHash ? 'text-blue-700' : 'text-slate-500'
                       }`}
                     >
                       {resetTarget.hasTokenHash
-                        ? 'Aktif (Hash SHA-256 Terverifikasi)'
-                        : 'Belum Ditetapkan'}
+                        ? `Aktif (v${Math.max(1, resetTarget.tokenVersion)})`
+                        : 'Belum / Dicabut'}
                     </p>
                   </div>
                 </div>
+                {!resetTarget.loginEnabled && resetTarget.disabledReason && (
+                  <p className="text-[11px] text-red-700 bg-red-50 border border-red-200 rounded px-2.5 py-1.5">
+                    Alasan nonaktif: {resetTarget.disabledReason}
+                  </p>
+                )}
               </div>
 
               {/* Reset Form */}
@@ -2209,29 +2477,17 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
                   <label className="block font-medium text-slate-700 mb-1">
                     Username (ID Pegawai / NIP — Wajib)
                   </label>
-                  <div className="flex flex-wrap gap-1.5">
-                    <input
-                      type="text"
-                      value={resetEmployeeIdInput}
-                      onChange={(e) => setResetEmployeeIdInput(e.target.value)}
-                      placeholder="Masukkan ID Pegawai / NIP (tanpa @email)"
-                      className="flex-1 min-w-[200px] px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
-                    />
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setResetEmployeeIdInput(
-                          resetTarget.nip && resetTarget.nip !== '-'
-                            ? `${resetTarget.nip}.r1`
-                            : `id.${Date.now().toString().slice(-6)}`
-                        )
-                      }
-                      className="inline-flex items-center gap-1 px-2.5 py-2 font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg whitespace-nowrap shrink-0"
-                    >
-                      <Wand2 className="w-3.5 h-3.5" />
-                      <span>ID Reset Otomatis</span>
-                    </button>
-                  </div>
+                  <input
+                    type="text"
+                    value={resetEmployeeIdInput}
+                    onChange={(e) => setResetEmployeeIdInput(e.target.value)}
+                    placeholder="Masukkan ID Pegawai / NIP (tanpa @email)"
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
+                  />
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    Reset Token tetap memakai ID Pegawai asli di atas tanpa akhiran tambahan,
+                    sekaligus mencabut sesi lama dan menjaga riwayat presensi.
+                  </p>
                 </div>
 
                 <div>
@@ -2270,6 +2526,22 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
                     </button>
                   </div>
                 </div>
+
+                {resetTarget.role !== 'admin' && (
+                  <div>
+                    <label className="block font-medium text-slate-700 mb-1">
+                      Catatan / Alasan Penonaktifan (Opsional saat mencabut akses)
+                    </label>
+                    <input
+                      type="text"
+                      value={resetDisabledReason}
+                      onChange={(e) => setResetDisabledReason(e.target.value)}
+                      maxLength={160}
+                      placeholder="Contoh: Mutasi keluar, cuti panjang, atau sedang reset token"
+                      className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg"
+                    />
+                  </div>
+                )}
               </div>
 
               {resetFeedback && (
@@ -2335,29 +2607,47 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
                 </div>
               )}
 
-              <div className="flex flex-wrap items-center justify-end gap-2 pt-3 border-t border-slate-100">
-                <button
-                  type="button"
-                  disabled={resettingUser}
-                  onClick={() => void handleExecuteReset('update_id_only')}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-lg whitespace-nowrap shrink-0 disabled:opacity-50"
-                >
-                  <Pencil className="w-3.5 h-3.5" />
-                  <span>Simpan ID Pegawai Saja</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={resettingUser}
-                  onClick={() => void handleExecuteReset('reset_id_and_token')}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg whitespace-nowrap shrink-0 disabled:opacity-50"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  <span>
-                    {resettingUser
-                      ? 'Mereset Akun...'
-                      : 'Reset ID Pegawai & Tetapkan Token Baru'}
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-100">
+                {resetTarget.role !== 'admin' ? (
+                  <button
+                    type="button"
+                    disabled={resettingUser}
+                    onClick={() => void handleExecuteReset('revoke_and_disable')}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 font-semibold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded-lg whitespace-nowrap shrink-0 disabled:opacity-50"
+                  >
+                    <ShieldOff className="w-3.5 h-3.5" />
+                    <span>Cabut &amp; Nonaktifkan Akses</span>
+                  </button>
+                ) : (
+                  <span className="text-[11px] text-slate-400">
+                    Akun Admin sekolah tidak dapat dicabut.
                   </span>
-                </button>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={resettingUser}
+                    onClick={() => void handleExecuteReset('update_id_only')}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-lg whitespace-nowrap shrink-0 disabled:opacity-50"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                    <span>Simpan ID Saja</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={resettingUser}
+                    onClick={() => void handleExecuteReset('reset_id_and_token')}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg whitespace-nowrap shrink-0 disabled:opacity-50"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>
+                      {resettingUser
+                        ? 'Memproses Reset...'
+                        : 'Reset Token & Aktifkan Akses'}
+                    </span>
+                  </button>
+                </div>
               </div>
             </div>
           </div>

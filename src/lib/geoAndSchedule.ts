@@ -558,3 +558,22 @@ export async function sha256Hex(value: string): Promise<string> {
     .map((b) => b.toString(16).padStart(2, '0'))
     .join('');
 }
+
+export function buildVersionedAuthAlias(
+  employeeIdOrDocId: string,
+  tokenVersion: number = 1,
+  domain: string = DEFAULT_EMPLOYEE_EMAIL_DOMAIN
+): string {
+  const cleanKey =
+    normalizeEmployeeIdUsername(employeeIdOrDocId).slice(0, 32) ||
+    `emp${Date.now().toString(36)}`;
+  const safeVersion = Math.max(1, Math.floor(tokenVersion));
+  const cleanDomain =
+    domain
+      .trim()
+      .toLowerCase()
+      .replace(/^@+/, '')
+      .replace(/[^a-z0-9.-]/g, '') || DEFAULT_EMPLOYEE_EMAIL_DOMAIN;
+  const nonce = Math.random().toString(36).slice(2, 6);
+  return `id.${cleanKey}.v${safeVersion}.${nonce}@${cleanDomain}`;
+}

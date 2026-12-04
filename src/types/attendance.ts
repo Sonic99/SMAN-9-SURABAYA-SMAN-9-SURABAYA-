@@ -15,6 +15,9 @@ export interface UserProfile {
   homeLat: number;
   homeLng: number;
   homeLocked: boolean;
+  loginEnabled?: boolean;
+  tokenVersion?: number;
+  employeeId?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -36,7 +39,20 @@ export interface EmployeeRecord {
   accountProvisioned?: boolean;
   loginTokenHash?: string;
   tokenRequired?: boolean;
+  loginEnabled?: boolean;
+  disabledReason?: string;
+  tokenVersion?: number;
+  lastResetBy?: string;
   createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface LoginIndexEntry {
+  idHash: string;
+  authAlias: string;
+  loginEnabled: boolean;
+  disabledReason: string;
+  tokenVersion: number;
   updatedAt?: unknown;
 }
 

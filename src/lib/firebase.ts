@@ -3,7 +3,6 @@ import {
   createUserWithEmailAndPassword,
   getAuth,
   GoogleAuthProvider,
-  sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signOut,
 } from 'firebase/auth';
@@ -36,10 +35,6 @@ export async function provisionEmployeeEmailAuth(
 
 export async function signInWithEmailPassword(email: string, password: string) {
   return signInWithEmailAndPassword(auth, email.trim(), password);
-}
-
-export async function sendEmployeePasswordReset(email: string): Promise<void> {
-  await sendPasswordResetEmail(auth, email.trim());
 }
 
 export enum OperationType {
