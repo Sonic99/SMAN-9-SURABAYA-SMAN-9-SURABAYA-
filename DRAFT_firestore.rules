@@ -114,7 +114,8 @@ service cloud.firestore {
       ])
       && data.keys().hasOnly([
         'id', 'headerLine1', 'headerLine2', 'schoolName', 'schoolAddress',
-        'schoolContact', 'npsn', 'webUrl', 'workcode', 'kepalaSekolah', 'kepalaSekolahNip',
+        'schoolContact', 'npsn', 'webUrl', 'schoolLat', 'schoolLng', 'schoolRadiusMeters',
+        'workcode', 'kepalaSekolah', 'kepalaSekolahNip',
         'logoDataUrl', 'updatedBy', 'updatedAt'
       ])
       && data.id is string && data.id == settingId && isValidId(data.id)
@@ -125,6 +126,9 @@ service cloud.firestore {
       && data.schoolContact is string && data.schoolContact.size() <= 200
       && data.npsn is string && data.npsn.size() <= 30
       && (!('webUrl' in data) || (data.webUrl is string && data.webUrl.size() <= 240))
+      && (!('schoolLat' in data) || (data.schoolLat is number && data.schoolLat >= -90 && data.schoolLat <= 90))
+      && (!('schoolLng' in data) || (data.schoolLng is number && data.schoolLng >= -180 && data.schoolLng <= 180))
+      && (!('schoolRadiusMeters' in data) || (data.schoolRadiusMeters is number && data.schoolRadiusMeters >= 50 && data.schoolRadiusMeters <= 2000))
       && data.workcode is string && data.workcode.size() <= 80
       && data.kepalaSekolah is string && data.kepalaSekolah.size() <= 100
       && data.kepalaSekolahNip is string && data.kepalaSekolahNip.size() <= 40
@@ -316,7 +320,8 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'headerLine1', 'headerLine2', 'schoolName', 'schoolAddress',
-          'schoolContact', 'npsn', 'webUrl', 'workcode', 'kepalaSekolah', 'kepalaSekolahNip',
+          'schoolContact', 'npsn', 'webUrl', 'schoolLat', 'schoolLng', 'schoolRadiusMeters',
+          'workcode', 'kepalaSekolah', 'kepalaSekolahNip',
           'logoDataUrl', 'updatedBy', 'updatedAt'
         ]);
 

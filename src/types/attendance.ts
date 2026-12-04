@@ -49,6 +49,9 @@ export interface SchoolConfig {
   schoolContact: string;
   npsn: string;
   webUrl?: string;
+  schoolLat?: number;
+  schoolLng?: number;
+  schoolRadiusMeters?: number;
   workcode: string;
   kepalaSekolah: string;
   kepalaSekolahNip: string;

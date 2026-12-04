@@ -187,6 +187,18 @@
           "maxLength": 240,
           "description": "Alamat web publik resmi aplikasi untuk telusur global"
         },
+        "schoolLat": {
+          "type": "number",
+          "description": "Latitude koordinat presisi SMA Negeri 9 Surabaya (Jl. Wijaya Kusuma No. 48)"
+        },
+        "schoolLng": {
+          "type": "number",
+          "description": "Longitude koordinat presisi SMA Negeri 9 Surabaya (Jl. Wijaya Kusuma No. 48)"
+        },
+        "schoolRadiusMeters": {
+          "type": "number",
+          "description": "Radius geofence presensi WFO sekolah dalam meter"
+        },
         "workcode": {
           "type": "string",
           "maxLength": 80

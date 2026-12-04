@@ -290,6 +290,19 @@ export default function App() {
             schoolContact: data.schoolContact || DEFAULT_SCHOOL_CONFIG.schoolContact,
             npsn: data.npsn || DEFAULT_SCHOOL_CONFIG.npsn,
             webUrl: data.webUrl || DEFAULT_PUBLIC_WEB_URL,
+            schoolLat:
+              typeof data.schoolLat === 'number' && Number.isFinite(data.schoolLat)
+                ? data.schoolLat
+                : SMAN9_SURABAYA.latitude,
+            schoolLng:
+              typeof data.schoolLng === 'number' && Number.isFinite(data.schoolLng)
+                ? data.schoolLng
+                : SMAN9_SURABAYA.longitude,
+            schoolRadiusMeters:
+              typeof data.schoolRadiusMeters === 'number' &&
+              Number.isFinite(data.schoolRadiusMeters)
+                ? data.schoolRadiusMeters
+                : SMAN9_SURABAYA.radiusMeters,
             workcode: data.workcode || DEFAULT_WORKCODE,
             kepalaSekolah: data.kepalaSekolah || DEFAULT_SCHOOL_CONFIG.kepalaSekolah,
             kepalaSekolahNip: data.kepalaSekolahNip || '-',
@@ -483,9 +496,19 @@ export default function App() {
       return {
         name: schoolConfig.schoolName || SMAN9_SURABAYA.name,
         address: schoolConfig.schoolAddress || SMAN9_SURABAYA.address,
-        lat: SMAN9_SURABAYA.latitude,
-        lng: SMAN9_SURABAYA.longitude,
-        radius: SMAN9_SURABAYA.radiusMeters,
+        lat:
+          typeof schoolConfig.schoolLat === 'number' && Number.isFinite(schoolConfig.schoolLat)
+            ? schoolConfig.schoolLat
+            : SMAN9_SURABAYA.latitude,
+        lng:
+          typeof schoolConfig.schoolLng === 'number' && Number.isFinite(schoolConfig.schoolLng)
+            ? schoolConfig.schoolLng
+            : SMAN9_SURABAYA.longitude,
+        radius:
+          typeof schoolConfig.schoolRadiusMeters === 'number' &&
+          Number.isFinite(schoolConfig.schoolRadiusMeters)
+            ? schoolConfig.schoolRadiusMeters
+            : SMAN9_SURABAYA.radiusMeters,
       };
     }
     return {
@@ -1278,6 +1301,24 @@ export default function App() {
   const handleSaveSchoolConfig = async (cfg: Omit<SchoolConfig, 'updatedAt'>) => {
     if (!authUser || !isAdmin) return;
     const ref = doc(db, 'settings', 'schoolConfig');
+    const safeLat =
+      typeof cfg.schoolLat === 'number' &&
+      Number.isFinite(cfg.schoolLat) &&
+      cfg.schoolLat >= -90 &&
+      cfg.schoolLat <= 90
+        ? Number(cfg.schoolLat.toFixed(6))
+        : SMAN9_SURABAYA.latitude;
+    const safeLng =
+      typeof cfg.schoolLng === 'number' &&
+      Number.isFinite(cfg.schoolLng) &&
+      cfg.schoolLng >= -180 &&
+      cfg.schoolLng <= 180
+        ? Number(cfg.schoolLng.toFixed(6))
+        : SMAN9_SURABAYA.longitude;
+    const safeRadius =
+      typeof cfg.schoolRadiusMeters === 'number' && Number.isFinite(cfg.schoolRadiusMeters)
+        ? Math.min(2000, Math.max(50, Math.round(cfg.schoolRadiusMeters)))
+        : SMAN9_SURABAYA.radiusMeters;
     const payload: SchoolConfig = {
       id: 'schoolConfig',
       headerLine1: clampStr(cfg.headerLine1, 120),
@@ -1287,6 +1328,9 @@ export default function App() {
       schoolContact: clampStr(cfg.schoolContact, 200),
       npsn: clampStr(cfg.npsn, 30),
       webUrl: clampStr(cfg.webUrl || DEFAULT_PUBLIC_WEB_URL, 240),
+      schoolLat: safeLat,
+      schoolLng: safeLng,
+      schoolRadiusMeters: safeRadius,
       workcode: clampStr(cfg.workcode, 80) || DEFAULT_WORKCODE,
       kepalaSekolah: clampStr(cfg.kepalaSekolah, 100),
       kepalaSekolahNip: clampStr(cfg.kepalaSekolahNip, 40),
@@ -1566,8 +1610,20 @@ export default function App() {
               <div className="py-2.5 flex justify-between gap-4">
                 <span className="text-slate-600">Radius WFO SMAN 9</span>
                 <span className="font-mono tabular-nums font-semibold text-slate-900">
-                  Maks. 200 m
+                  Maks. {schoolConfig.schoolRadiusMeters ?? SMAN9_SURABAYA.radiusMeters} m
                 </span>
+              </div>
+              <div className="py-2.5 flex justify-between gap-4">
+                <span className="text-slate-600">Titik GPS Sekolah</span>
+                <a
+                  href={`https://www.google.com/maps?q=${schoolConfig.schoolLat ?? SMAN9_SURABAYA.latitude},${schoolConfig.schoolLng ?? SMAN9_SURABAYA.longitude}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="font-mono tabular-nums font-semibold text-blue-700 hover:underline text-right"
+                >
+                  {(schoolConfig.schoolLat ?? SMAN9_SURABAYA.latitude).toFixed(6)},{' '}
+                  {(schoolConfig.schoolLng ?? SMAN9_SURABAYA.longitude).toFixed(6)}
+                </a>
               </div>
               <div className="py-2.5 flex justify-between gap-4">
                 <span className="text-slate-600">Mode WFH</span>
@@ -1955,6 +2011,9 @@ export default function App() {
           <WfhProfilePanel
             profile={profile}
             isAdmin={isAdmin}
+            schoolLat={schoolConfig.schoolLat ?? SMAN9_SURABAYA.latitude}
+            schoolLng={schoolConfig.schoolLng ?? SMAN9_SURABAYA.longitude}
+            schoolRadiusMeters={schoolConfig.schoolRadiusMeters ?? SMAN9_SURABAYA.radiusMeters}
             unlockRequests={unlockRequests}
             allUsers={allUsers}
             onSaveProfile={handleSaveProfile}

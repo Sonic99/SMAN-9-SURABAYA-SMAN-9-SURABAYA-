@@ -10,11 +10,14 @@ import {
   XCircle,
 } from 'lucide-react';
 import { UnlockRequest, UserProfile } from '../types/attendance';
-import { reverseGeocode } from '../lib/geoAndSchedule';
+import { reverseGeocode, SMAN9_SURABAYA } from '../lib/geoAndSchedule';
 
 interface WfhProfilePanelProps {
   profile: UserProfile;
   isAdmin: boolean;
+  schoolLat?: number;
+  schoolLng?: number;
+  schoolRadiusMeters?: number;
   unlockRequests: UnlockRequest[];
   allUsers: UserProfile[];
   onSaveProfile: (updates: {
@@ -37,6 +40,9 @@ interface WfhProfilePanelProps {
 export const WfhProfilePanel: React.FC<WfhProfilePanelProps> = ({
   profile,
   isAdmin,
+  schoolLat = SMAN9_SURABAYA.latitude,
+  schoolLng = SMAN9_SURABAYA.longitude,
+  schoolRadiusMeters = SMAN9_SURABAYA.radiusMeters,
   unlockRequests,
   allUsers,
   onSaveProfile,
@@ -285,7 +291,7 @@ export const WfhProfilePanel: React.FC<WfhProfilePanelProps> = ({
                   value={homeLat}
                   onChange={(e) => setHomeLat(e.target.value)}
                   disabled={!canEditHome}
-                  placeholder="-7.257791"
+                  placeholder="-7.257475"
                   className="w-full px-3 py-2 text-sm font-mono tabular-nums bg-slate-50 border border-slate-200 rounded-lg disabled:bg-slate-100 disabled:text-slate-600"
                 />
               </div>
@@ -299,7 +305,7 @@ export const WfhProfilePanel: React.FC<WfhProfilePanelProps> = ({
                   value={homeLng}
                   onChange={(e) => setHomeLng(e.target.value)}
                   disabled={!canEditHome}
-                  placeholder="112.750441"
+                  placeholder="112.750175"
                   className="w-full px-3 py-2 text-sm font-mono tabular-nums bg-slate-50 border border-slate-200 rounded-lg disabled:bg-slate-100 disabled:text-slate-600"
                 />
               </div>
@@ -415,8 +421,12 @@ export const WfhProfilePanel: React.FC<WfhProfilePanelProps> = ({
               </li>
               <li>
                 <strong className="text-slate-900">WFO (Sekolah):</strong> Radius maksimal{' '}
-                <span className="font-mono tabular-nums font-semibold">200 m</span> dari titik
-                koordinat SMA Negeri 9 Surabaya (<span className="font-mono">-7.257791, 112.750441</span>).
+                <span className="font-mono tabular-nums font-semibold">{schoolRadiusMeters} m</span> dari titik
+                koordinat SMA Negeri 9 Surabaya (
+                <span className="font-mono">
+                  {schoolLat.toFixed(6)}, {schoolLng.toFixed(6)}
+                </span>
+                ).
               </li>
               <li>
                 <strong className="text-slate-900">WFH (Rumah):</strong> Radius maksimal{' '}

@@ -1218,7 +1218,7 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
                 step="any"
                 value={homeLat}
                 onChange={(e) => setHomeLat(e.target.value)}
-                placeholder="-7.257791"
+                placeholder="-7.257475"
                 className="w-full px-3 py-1.5 bg-white border border-slate-200 rounded-lg font-mono tabular-nums"
               />
             </div>
@@ -1229,7 +1229,7 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
                 step="any"
                 value={homeLng}
                 onChange={(e) => setHomeLng(e.target.value)}
-                placeholder="112.750441"
+                placeholder="112.750175"
                 className="w-full px-3 py-1.5 bg-white border border-slate-200 rounded-lg font-mono tabular-nums"
               />
             </div>

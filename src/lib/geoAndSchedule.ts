@@ -8,8 +8,8 @@ export const DEFAULT_EMBLEM_PATH = '/src/assets/images/sman9_school_emblem_17961
 export const SMAN9_SURABAYA = {
   name: 'SMA Negeri 9 Surabaya',
   address: 'Jl. Wijaya Kusuma No. 48, Ketabang, Kec. Genteng, Surabaya 60272',
-  latitude: -7.257791,
-  longitude: 112.750441,
+  latitude: -7.257475,
+  longitude: 112.750175,
   radiusMeters: 200,
 };
 
@@ -22,6 +22,9 @@ export const DEFAULT_SCHOOL_CONFIG: Omit<SchoolConfig, 'updatedAt'> = {
   schoolContact: 'Telp. (031) 5341175 · Laman: www.sman9sby.sch.id · Email: smanixsurabaya@gmail.com',
   npsn: '20532245',
   webUrl: DEFAULT_PUBLIC_WEB_URL,
+  schoolLat: SMAN9_SURABAYA.latitude,
+  schoolLng: SMAN9_SURABAYA.longitude,
+  schoolRadiusMeters: SMAN9_SURABAYA.radiusMeters,
   workcode: DEFAULT_WORKCODE,
   kepalaSekolah: 'Kepala SMA Negeri 9 Surabaya',
   kepalaSekolahNip: '-',
