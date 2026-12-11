@@ -56,6 +56,18 @@ export interface LoginIndexEntry {
   updatedAt?: unknown;
 }
 
+export interface TokenRequest {
+  id: string;
+  idHash: string;
+  employeeId: string;
+  reason: string;
+  status: 'pending' | 'fulfilled' | 'claimed' | 'rejected';
+  issuedToken: string;
+  reviewedBy: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
 export interface SchoolConfig {
   id: string;
   headerLine1: string;

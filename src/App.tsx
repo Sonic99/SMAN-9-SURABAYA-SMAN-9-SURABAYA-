@@ -33,7 +33,10 @@ import {
   LogIn,
   LogOut,
   MapPin,
+  RefreshCw,
+  Send,
   ShieldCheck,
+  XCircle,
 } from 'lucide-react';
 import {
   auth,
@@ -54,6 +57,7 @@ import {
   DEFAULT_SCHOOL_CONFIG,
   DEFAULT_WORKCODE,
   evaluateAttendanceSchedule,
+  generateTokenRequestId,
   getExpectedDepartureLabel,
   getWibTimeParts,
   normalizeEmployeeIdUsername,
@@ -72,6 +76,7 @@ import {
   GeoPositionState,
   LoginIndexEntry,
   SchoolConfig,
+  TokenRequest,
   UnlockRequest,
   UserProfile,
   WorkMode,
@@ -106,6 +111,21 @@ export default function App() {
   const [showLoginToken, setShowLoginToken] = useState(false);
   const [signingInEmployee, setSigningInEmployee] = useState(false);
   const isVerifyingLoginRef = useRef(false);
+  const [tokenMismatchOffer, setTokenMismatchOffer] = useState<{
+    employeeId: string;
+    idHash: string;
+  } | null>(null);
+  const [tokenRequestReason, setTokenRequestReason] = useState('Token tidak cocok saat login');
+  const [submittingTokenRequest, setSubmittingTokenRequest] = useState(false);
+  const [activeTokenRequestId, setActiveTokenRequestId] = useState<string>(() => {
+    try {
+      return sessionStorage.getItem('sman9_active_treq_id') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [activeTokenRequest, setActiveTokenRequest] = useState<TokenRequest | null>(null);
+  const autoLoginTriggeredRef = useRef<string | null>(null);
 
   const [activeNav, setActiveNav] = useState<NavTab>('presensi');
   const [workMode, setWorkMode] = useState<WorkMode>('WFO');
@@ -140,6 +160,7 @@ export default function App() {
   const [recordsLoading, setRecordsLoading] = useState(true);
   const [repoScope, setRepoScope] = useState<'mine' | 'all'>('mine');
   const [unlockRequests, setUnlockRequests] = useState<UnlockRequest[]>([]);
+  const [tokenRequests, setTokenRequests] = useState<TokenRequest[]>([]);
   const [allUsers, setAllUsers] = useState<UserProfile[]>([]);
   const [employees, setEmployees] = useState<EmployeeRecord[]>([]);
 
@@ -213,6 +234,7 @@ export default function App() {
         setMyRecords([]);
         setAllRecords([]);
         setUnlockRequests([]);
+        setTokenRequests([]);
         setAllUsers([]);
         setEmployees([]);
         setRecordsLoading(false);
@@ -488,9 +510,27 @@ export default function App() {
       }
     );
 
+    const unsubTokenReqs = onSnapshot(
+      collection(db, 'tokenRequests'),
+      (snap) => {
+        const list = snap.docs.map((d) => d.data() as TokenRequest);
+        list.sort((a, b) => {
+          if (a.status === 'pending' && b.status !== 'pending') return -1;
+          if (a.status !== 'pending' && b.status === 'pending') return 1;
+          return b.id.localeCompare(a.id);
+        });
+        setTokenRequests(list);
+      },
+      (error) => {
+        if (!auth.currentUser) return;
+        handleFirestoreError(error, OperationType.LIST, 'tokenRequests');
+      }
+    );
+
     return () => {
       unsubAllAtt();
       unsubAllUsers();
+      unsubTokenReqs();
     };
   }, [hasVerifiedSession, authUser]);
 
@@ -637,156 +677,325 @@ export default function App() {
     }
   };
 
+  const performEmployeeSignIn = useCallback(
+    async (empIdInput: string, tokenInput: string, claimRequestId?: string) => {
+      const rawEmployeeId = empIdInput.trim();
+      if (!rawEmployeeId) {
+        setAuthError('Username (ID Pegawai / NIP) wajib diisi.');
+        setAuthProviderDisabled(false);
+        return;
+      }
+      if (rawEmployeeId.includes('@')) {
+        setAuthError(
+          'Masuk lewat email telah dihapus. Gunakan ID Pegawai (NIP) sebagai Username tanpa tanda @.'
+        );
+        setAuthProviderDisabled(false);
+        return;
+      }
+
+      const normalizedId = normalizeEmployeeIdUsername(rawEmployeeId);
+      const legacyAuthEmail = resolveEmployeeIdAuthEmail(rawEmployeeId);
+      if (!normalizedId || !legacyAuthEmail) {
+        setAuthError('Format ID Pegawai tidak valid. Periksa kembali ID Pegawai / NIP Anda.');
+        setAuthProviderDisabled(false);
+        return;
+      }
+
+      const cleanToken = normalizeLoginToken(tokenInput);
+      if (!cleanToken || cleanToken.length < 6) {
+        setAuthError('Password (Token Pegawai) wajib diisi minimal 6 karakter.');
+        setAuthProviderDisabled(false);
+        return;
+      }
+
+      setAuthError(null);
+      setAuthProviderDisabled(false);
+      setTokenMismatchOffer(null);
+      setSigningInEmployee(true);
+      isVerifyingLoginRef.current = true;
+      let idHash = '';
+      try {
+        idHash = await sha256Hex(normalizedId);
+        let authAliasToUse = legacyAuthEmail;
+
+        try {
+          const indexSnap = await getDoc(doc(db, 'loginIndex', idHash));
+          if (indexSnap.exists()) {
+            const idx = indexSnap.data() as LoginIndexEntry;
+            if (!idx.loginEnabled) {
+              setTokenMismatchOffer(null);
+              setAuthError(
+                `Akses masuk untuk ID Pegawai "${rawEmployeeId}" sedang DINONAKTIFKAN oleh Admin${
+                  idx.disabledReason ? ` (${idx.disabledReason})` : ''
+                }. Hubungi Admin Kepegawaian.`
+              );
+              return;
+            }
+            if (idx.authAlias) {
+              authAliasToUse = idx.authAlias;
+            }
+          }
+        } catch {
+          // Fallback to deterministic alias if loginIndex is not yet populated
+        }
+
+        const cred = await signInWithEmailPassword(authAliasToUse, cleanToken);
+
+        // Verify Firebase ID token & employee access status before admitting session
+        await cred.user.getIdToken(true);
+
+        const userSnap = await getDoc(doc(db, 'users', cred.user.uid));
+        if (!userSnap.exists()) {
+          await signOut(auth);
+          setAuthUser(null);
+          setProfile(null);
+          setTokenMismatchOffer({ employeeId: rawEmployeeId, idHash });
+          setAuthError(
+            'Akun ID Pegawai ini belum aktif atau sudah direset oleh Admin. Anda dapat mengajukan permintaan token baru ke Admin di bawah ini.'
+          );
+          return;
+        }
+
+        const userData = userSnap.data() as UserProfile;
+        if (userData.role !== 'admin' && userData.loginEnabled === false) {
+          await signOut(auth);
+          setAuthUser(null);
+          setProfile(null);
+          setTokenMismatchOffer(null);
+          setAuthError(
+            'Akses masuk akun Anda telah DINONAKTIFKAN oleh Admin Kepegawaian.'
+          );
+          return;
+        }
+
+        const empQuery = query(
+          collection(db, 'employees'),
+          where('authUid', '==', cred.user.uid)
+        );
+        const empSnap = await getDocs(empQuery);
+        const empData = empSnap.docs[0]?.data() as EmployeeRecord | undefined;
+
+        if (empData?.loginEnabled === false) {
+          await signOut(auth);
+          setAuthUser(null);
+          setProfile(null);
+          setTokenMismatchOffer(null);
+          setAuthError(
+            `Akses masuk akun Anda dinonaktifkan oleh Admin${
+              empData.disabledReason ? `: ${empData.disabledReason}` : '.'
+            }`
+          );
+          return;
+        }
+
+        if (empData?.loginTokenHash) {
+          const enteredHash = await sha256Hex(cleanToken);
+          if (enteredHash !== empData.loginTokenHash) {
+            await signOut(auth);
+            setAuthUser(null);
+            setProfile(null);
+            setTokenMismatchOffer({ employeeId: rawEmployeeId, idHash });
+            setAuthError(
+              'Password (Token) tidak sesuai. Klik "Minta Token Baru ke Admin" di bawah agar Admin menempelkan token baru untuk langsung masuk.'
+            );
+            return;
+          }
+        }
+
+        const reqIdToClaim = claimRequestId || activeTokenRequestId;
+        if (reqIdToClaim) {
+          try {
+            await updateDoc(doc(db, 'tokenRequests', reqIdToClaim), {
+              status: 'claimed',
+              issuedToken: '',
+              updatedAt: serverTimestamp(),
+            });
+          } catch {
+            // Non-blocking cleanup
+          }
+          try {
+            sessionStorage.removeItem('sman9_active_treq_id');
+          } catch {
+            // Ignore
+          }
+          setActiveTokenRequestId('');
+          setActiveTokenRequest(null);
+        }
+
+        setLoginToken('');
+        setTokenMismatchOffer(null);
+        setProfile(userData);
+        setAuthUser(cred.user);
+        setAuthReady(true);
+      } catch (err) {
+        const code = (err as { code?: string })?.code || '';
+        if (code === 'auth/operation-not-allowed') {
+          setAuthProviderDisabled(true);
+          setAuthError(
+            'Autentikasi ID & Token belum aktif di Firebase Console (Authentication → Sign-in method → Email/Password).'
+          );
+        } else if (
+          code === 'auth/invalid-credential' ||
+          code === 'auth/wrong-password' ||
+          code === 'auth/user-not-found'
+        ) {
+          if (idHash) {
+            setTokenMismatchOffer({ employeeId: rawEmployeeId, idHash });
+          }
+          setAuthError(
+            'Username (ID Pegawai) atau Password (Token) tidak cocok. Gunakan menu "Minta Token Baru ke Admin" di bawah untuk mendapatkan token baru dan langsung login otomatis.'
+          );
+        } else if (code === 'auth/user-disabled') {
+          setTokenMismatchOffer(null);
+          setAuthError('Akun ini dinonaktifkan oleh Admin.');
+        } else if (code === 'auth/too-many-requests') {
+          setAuthError('Terlalu banyak percobaan login. Silakan tunggu beberapa saat.');
+        } else {
+          setAuthError(
+            err instanceof Error ? err.message : 'Gagal masuk dengan ID Pegawai dan Token.'
+          );
+        }
+      } finally {
+        isVerifyingLoginRef.current = false;
+        setSigningInEmployee(false);
+      }
+    },
+    [activeTokenRequestId]
+  );
+
+  const performSignInRef = useRef(performEmployeeSignIn);
+  useEffect(() => {
+    performSignInRef.current = performEmployeeSignIn;
+  }, [performEmployeeSignIn]);
+
+  // Live single-doc listener on the login screen for pending token requests -> instant auto-login when Admin pastes token
+  useEffect(() => {
+    if (authUser || !activeTokenRequestId) return;
+    const reqRef = doc(db, 'tokenRequests', activeTokenRequestId);
+    const unsub = onSnapshot(
+      reqRef,
+      (snap) => {
+        if (!snap.exists()) {
+          setActiveTokenRequest(null);
+          setActiveTokenRequestId('');
+          try {
+            sessionStorage.removeItem('sman9_active_treq_id');
+          } catch {
+            // Ignore
+          }
+          return;
+        }
+        const data = snap.data() as TokenRequest;
+        setActiveTokenRequest(data);
+        if (data.status === 'fulfilled' && data.issuedToken) {
+          setLoginEmployeeId(data.employeeId);
+          setLoginToken(data.issuedToken);
+          setAuthError(null);
+          setTokenMismatchOffer(null);
+          if (autoLoginTriggeredRef.current !== data.id) {
+            autoLoginTriggeredRef.current = data.id;
+            void performSignInRef.current(data.employeeId, data.issuedToken, data.id);
+          }
+        }
+      },
+      () => {
+        setActiveTokenRequest(null);
+      }
+    );
+    return () => unsub();
+  }, [authUser, activeTokenRequestId]);
+
   const handleSignInEmployee = async (e: React.FormEvent) => {
     e.preventDefault();
+    await performEmployeeSignIn(loginEmployeeId, loginToken);
+  };
+
+  const handleOpenManualTokenRequest = async () => {
     const rawEmployeeId = loginEmployeeId.trim();
-    if (!rawEmployeeId) {
-      setAuthError('Username (ID Pegawai / NIP) wajib diisi.');
-      setAuthProviderDisabled(false);
+    if (!rawEmployeeId || rawEmployeeId.includes('@')) {
+      setAuthError('Masukkan ID Pegawai / NIP terlebih dahulu sebelum meminta token.');
       return;
     }
-    if (rawEmployeeId.includes('@')) {
-      setAuthError(
-        'Masuk lewat email telah dihapus. Gunakan ID Pegawai (NIP) sebagai Username tanpa tanda @.'
-      );
-      setAuthProviderDisabled(false);
-      return;
-    }
-
     const normalizedId = normalizeEmployeeIdUsername(rawEmployeeId);
-    const legacyAuthEmail = resolveEmployeeIdAuthEmail(rawEmployeeId);
-    if (!normalizedId || !legacyAuthEmail) {
-      setAuthError('Format ID Pegawai tidak valid. Periksa kembali ID Pegawai / NIP Anda.');
-      setAuthProviderDisabled(false);
+    if (!normalizedId) {
+      setAuthError('Format ID Pegawai tidak valid.');
       return;
     }
-
-    const cleanToken = normalizeLoginToken(loginToken);
-    if (!cleanToken || cleanToken.length < 6) {
-      setAuthError('Password (Token Pegawai) wajib diisi minimal 6 karakter.');
-      setAuthProviderDisabled(false);
-      return;
-    }
-
+    const idHash = await sha256Hex(normalizedId);
     setAuthError(null);
-    setAuthProviderDisabled(false);
-    setSigningInEmployee(true);
-    isVerifyingLoginRef.current = true;
-    try {
-      const idHash = await sha256Hex(normalizedId);
-      let authAliasToUse = legacyAuthEmail;
+    setTokenMismatchOffer({ employeeId: rawEmployeeId, idHash });
+  };
 
+  const handleSubmitTokenRequest = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const rawId = (tokenMismatchOffer?.employeeId || loginEmployeeId).trim();
+    const normalizedId = normalizeEmployeeIdUsername(rawId);
+    if (!rawId || rawId.includes('@') || !normalizedId) {
+      setAuthError('ID Pegawai / NIP wajib diisi dengan benar tanpa tanda @.');
+      return;
+    }
+
+    setSubmittingTokenRequest(true);
+    setAuthError(null);
+    try {
+      const idHash = tokenMismatchOffer?.idHash || (await sha256Hex(normalizedId));
       try {
         const indexSnap = await getDoc(doc(db, 'loginIndex', idHash));
         if (indexSnap.exists()) {
           const idx = indexSnap.data() as LoginIndexEntry;
           if (!idx.loginEnabled) {
+            setTokenMismatchOffer(null);
             setAuthError(
-              `Akses masuk untuk ID Pegawai "${rawEmployeeId}" sedang DINONAKTIFKAN oleh Admin${
+              `Akses masuk untuk ID Pegawai "${rawId}" sedang DINONAKTIFKAN oleh Admin${
                 idx.disabledReason ? ` (${idx.disabledReason})` : ''
               }. Hubungi Admin Kepegawaian.`
             );
             return;
           }
-          if (idx.authAlias) {
-            authAliasToUse = idx.authAlias;
-          }
         }
       } catch {
-        // Fallback to deterministic alias if loginIndex is not yet populated
+        // Proceed if loginIndex doesn't exist yet
       }
 
-      const cred = await signInWithEmailPassword(authAliasToUse, cleanToken);
-
-      // Verify Firebase ID token & employee access status before admitting session
-      await cred.user.getIdToken(true);
-
-      const userSnap = await getDoc(doc(db, 'users', cred.user.uid));
-      if (!userSnap.exists()) {
-        await signOut(auth);
-        setAuthUser(null);
-        setProfile(null);
-        setAuthError(
-          'Akun ID Pegawai ini belum aktif atau sudah direset oleh Admin. Hubungi Admin Kepegawaian.'
-        );
-        return;
+      const requestId = generateTokenRequestId();
+      const payload: TokenRequest = {
+        id: requestId,
+        idHash,
+        employeeId: clampStr(rawId, 40),
+        reason: clampStr(tokenRequestReason || 'Token tidak cocok saat masuk presensi', 200),
+        status: 'pending',
+        issuedToken: '',
+        reviewedBy: '',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      await setDoc(doc(db, 'tokenRequests', requestId), payload);
+      autoLoginTriggeredRef.current = null;
+      try {
+        sessionStorage.setItem('sman9_active_treq_id', requestId);
+      } catch {
+        // Ignore
       }
-
-      const userData = userSnap.data() as UserProfile;
-      if (userData.role !== 'admin' && userData.loginEnabled === false) {
-        await signOut(auth);
-        setAuthUser(null);
-        setProfile(null);
-        setAuthError(
-          'Akses masuk akun Anda telah DINONAKTIFKAN oleh Admin Kepegawaian.'
-        );
-        return;
-      }
-
-      const empQuery = query(
-        collection(db, 'employees'),
-        where('authUid', '==', cred.user.uid)
-      );
-      const empSnap = await getDocs(empQuery);
-      const empData = empSnap.docs[0]?.data() as EmployeeRecord | undefined;
-
-      if (empData?.loginEnabled === false) {
-        await signOut(auth);
-        setAuthUser(null);
-        setProfile(null);
-        setAuthError(
-          `Akses masuk akun Anda dinonaktifkan oleh Admin${
-            empData.disabledReason ? `: ${empData.disabledReason}` : '.'
-          }`
-        );
-        return;
-      }
-
-      if (empData?.loginTokenHash) {
-        const enteredHash = await sha256Hex(cleanToken);
-        if (enteredHash !== empData.loginTokenHash) {
-          await signOut(auth);
-          setAuthUser(null);
-          setProfile(null);
-          setAuthError(
-            'Password (Token) tidak sesuai. Hubungi Admin Kepegawaian untuk cek atau reset token Anda.'
-          );
-          return;
-        }
-      }
-
-      setLoginToken('');
-      setProfile(userData);
-      setAuthUser(cred.user);
-      setAuthReady(true);
+      setActiveTokenRequestId(requestId);
+      setTokenMismatchOffer(null);
     } catch (err) {
-      const code = (err as { code?: string })?.code || '';
-      if (code === 'auth/operation-not-allowed') {
-        setAuthProviderDisabled(true);
-        setAuthError(
-          'Autentikasi ID & Token belum aktif di Firebase Console (Authentication → Sign-in method → Email/Password).'
-        );
-      } else if (
-        code === 'auth/invalid-credential' ||
-        code === 'auth/wrong-password' ||
-        code === 'auth/user-not-found'
-      ) {
-        setAuthError(
-          'Username (ID Pegawai) atau Password (Token) tidak cocok atau telah direset. Hubungi Admin Kepegawaian.'
-        );
-      } else if (code === 'auth/user-disabled') {
-        setAuthError('Akun ini dinonaktifkan oleh Admin.');
-      } else if (code === 'auth/too-many-requests') {
-        setAuthError('Terlalu banyak percobaan login. Silakan tunggu beberapa saat.');
-      } else {
-        setAuthError(
-          err instanceof Error ? err.message : 'Gagal masuk dengan ID Pegawai dan Token.'
-        );
-      }
+      setAuthError(
+        err instanceof Error ? err.message : 'Gagal mengirim permintaan token baru ke Admin.'
+      );
     } finally {
-      isVerifyingLoginRef.current = false;
-      setSigningInEmployee(false);
+      setSubmittingTokenRequest(false);
     }
+  };
+
+  const handleDismissActiveTokenRequest = () => {
+    try {
+      sessionStorage.removeItem('sman9_active_treq_id');
+    } catch {
+      // Ignore
+    }
+    autoLoginTriggeredRef.current = null;
+    setActiveTokenRequestId('');
+    setActiveTokenRequest(null);
   };
 
   const handleSignOut = async () => {
@@ -1714,6 +1923,86 @@ export default function App() {
     }
   };
 
+  // Token Request Fulfillment Handlers (Admin attaches new token -> Employee logs in automatically)
+  const handleFulfillTokenRequest = async (
+    req: TokenRequest,
+    customToken: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (!authUser || !isAdmin) {
+      return { ok: false, error: 'Hanya Admin yang dapat menempelkan token baru.' };
+    }
+    const cleanToken = normalizeLoginToken(customToken);
+    if (cleanToken.length < 6) {
+      return { ok: false, error: 'Token minimal 6 karakter.' };
+    }
+
+    const normReqId = normalizeEmployeeIdUsername(req.employeeId);
+    const matchedEmp =
+      employees.find((e) => normalizeEmployeeIdUsername(e.nip) === normReqId) || null;
+    const matchedUser =
+      allUsers.find((u) => matchedEmp?.authUid && u.uid === matchedEmp.authUid) ||
+      allUsers.find((u) => u.nip && normalizeEmployeeIdUsername(u.nip) === normReqId) ||
+      null;
+
+    const resetRes = await handleAdminResetEmployeeCredentials(matchedEmp, matchedUser, {
+      mode: 'reset_id_and_token',
+      newEmployeeId: matchedEmp?.nip || req.employeeId,
+      newToken: cleanToken,
+    });
+
+    if (!resetRes.ok) {
+      return { ok: false, error: resetRes.error || 'Gagal menetapkan token baru.' };
+    }
+
+    try {
+      await updateDoc(doc(db, 'tokenRequests', req.id), {
+        status: 'fulfilled',
+        issuedToken: cleanToken,
+        reviewedBy: clampStr(authUser.email || 'admin', 160),
+        updatedAt: serverTimestamp(),
+      });
+      setToastMsg({
+        type: 'success',
+        text: `Token baru (${cleanToken}) berhasil ditempelkan untuk ${
+          matchedEmp?.name || req.employeeId
+        }. Pegawai kini otomatis dapat masuk.`,
+      });
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal memperbarui status permintaan token.',
+      };
+    }
+  };
+
+  const handleRejectTokenRequest = async (req: TokenRequest): Promise<void> => {
+    if (!authUser || !isAdmin) return;
+    try {
+      await updateDoc(doc(db, 'tokenRequests', req.id), {
+        status: 'rejected',
+        issuedToken: '',
+        reviewedBy: clampStr(authUser.email || 'admin', 160),
+        updatedAt: serverTimestamp(),
+      });
+      setToastMsg({
+        type: 'success',
+        text: `Permintaan token untuk ID ${req.employeeId} telah ditolak.`,
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `tokenRequests/${req.id}`);
+    }
+  };
+
+  const handleDeleteTokenRequest = async (reqId: string): Promise<void> => {
+    if (!authUser || !isAdmin) return;
+    try {
+      await deleteDoc(doc(db, 'tokenRequests', reqId));
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `tokenRequests/${reqId}`);
+    }
+  };
+
   // School Kop & Workcode Config Handler
   const handleSaveSchoolConfig = async (cfg: Omit<SchoolConfig, 'updatedAt'>) => {
     if (!authUser || !isAdmin) return;
@@ -1963,10 +2252,18 @@ export default function App() {
                   <LogIn className="w-3.5 h-3.5" />
                   <span>{signingInEmployee ? 'Memverifikasi ID & Token...' : 'Masuk Presensi'}</span>
                 </button>
-                <p className="text-[11px] text-slate-500 text-center leading-relaxed">
-                  Masuk lewat email sudah dihapus. Lupa ID Pegawai atau Token? Hubungi Admin
-                  Kepegawaian untuk melihat atau mereset Token Anda.
-                </p>
+                <div className="text-[11px] text-slate-500 text-center leading-relaxed space-y-1">
+                  <p>
+                    Masuk lewat email sudah dihapus. Wajib memakai ID Pegawai &amp; Token.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => void handleOpenManualTokenRequest()}
+                    className="font-semibold text-blue-700 hover:underline"
+                  >
+                    Token tidak cocok atau lupa token? Minta Token Baru ke Admin
+                  </button>
+                </div>
               </form>
             </div>
 
@@ -1996,6 +2293,151 @@ export default function App() {
                       <span>Khusus Admin: Pengaturan Sign-in Firebase Console</span>
                     </a>
                   </div>
+                )}
+              </div>
+            )}
+
+            {tokenMismatchOffer && (
+              <form
+                onSubmit={(e) => void handleSubmitTokenRequest(e)}
+                className="bg-amber-50 border border-amber-300 rounded-xl p-4 max-w-md space-y-3 text-xs"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <p className="font-semibold text-amber-950 flex items-center gap-1.5">
+                      <KeyRound className="w-3.5 h-3.5 text-amber-700" />
+                      <span>Minta Token Baru Otomatis ke Admin</span>
+                    </p>
+                    <p className="text-[11px] text-amber-900 mt-0.5">
+                      ID Pegawai:{' '}
+                      <strong className="font-mono">{tokenMismatchOffer.employeeId}</strong> · Setelah
+                      Admin menempelkan token baru, akun Anda akan langsung masuk otomatis.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setTokenMismatchOffer(null)}
+                    className="text-amber-700 hover:text-amber-950 p-0.5"
+                    aria-label="Tutup form minta token"
+                  >
+                    <XCircle className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-medium text-amber-950 mb-1">
+                    Catatan untuk Admin (Opsional)
+                  </label>
+                  <input
+                    type="text"
+                    value={tokenRequestReason}
+                    onChange={(e) => setTokenRequestReason(e.target.value)}
+                    maxLength={200}
+                    placeholder="Contoh: Token tidak cocok saat login pagi"
+                    className="w-full px-3 py-1.5 bg-white border border-amber-200 rounded-lg text-slate-900"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={submittingTokenRequest}
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 font-semibold text-white bg-amber-700 hover:bg-amber-800 rounded-lg transition-colors disabled:opacity-50"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>
+                    {submittingTokenRequest
+                      ? 'Mengirim Permintaan ke Admin...'
+                      : 'Kirim Permintaan Token ke Admin'}
+                  </span>
+                </button>
+              </form>
+            )}
+
+            {activeTokenRequest && (
+              <div
+                className={`rounded-xl border p-4 max-w-md space-y-2.5 text-xs ${
+                  activeTokenRequest.status === 'fulfilled'
+                    ? 'bg-emerald-50 border-emerald-300 text-emerald-950'
+                    : activeTokenRequest.status === 'rejected'
+                    ? 'bg-red-50 border-red-200 text-red-900'
+                    : 'bg-blue-50 border-blue-200 text-blue-950'
+                }`}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="space-y-0.5">
+                    <p className="font-semibold flex items-center gap-1.5">
+                      {activeTokenRequest.status === 'pending' && (
+                        <>
+                          <RefreshCw className="w-3.5 h-3.5 animate-spin text-blue-700" />
+                          <span>Menunggu Admin Menempelkan Token Baru...</span>
+                        </>
+                      )}
+                      {activeTokenRequest.status === 'fulfilled' && (
+                        <>
+                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700" />
+                          <span>Token Baru Ditempelkan Admin!</span>
+                        </>
+                      )}
+                      {activeTokenRequest.status === 'rejected' && (
+                        <>
+                          <XCircle className="w-3.5 h-3.5 text-red-700" />
+                          <span>Permintaan Token Ditolak Admin</span>
+                        </>
+                      )}
+                    </p>
+                    <p className="text-[11px]">
+                      ID Pegawai:{' '}
+                      <strong className="font-mono">{activeTokenRequest.employeeId}</strong>
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleDismissActiveTokenRequest}
+                    className="text-[11px] font-medium hover:underline shrink-0"
+                  >
+                    Tutup
+                  </button>
+                </div>
+
+                {activeTokenRequest.status === 'pending' && (
+                  <p className="text-[11px] text-blue-900 leading-relaxed">
+                    Biarkan halaman ini terbuka. Begitu Admin menempelkan token baru, kolom token
+                    akan terisi dan Anda akan langsung masuk ke halaman presensi secara otomatis.
+                  </p>
+                )}
+
+                {activeTokenRequest.status === 'fulfilled' && activeTokenRequest.issuedToken && (
+                  <div className="space-y-2 pt-1">
+                    <p className="text-[11px] font-mono bg-white border border-emerald-200 rounded-lg px-3 py-2">
+                      Token Baru Aktif: <strong>{activeTokenRequest.issuedToken}</strong>
+                    </p>
+                    <button
+                      type="button"
+                      disabled={signingInEmployee}
+                      onClick={() =>
+                        void performEmployeeSignIn(
+                          activeTokenRequest.employeeId,
+                          activeTokenRequest.issuedToken,
+                          activeTokenRequest.id
+                        )
+                      }
+                      className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg transition-colors disabled:opacity-50"
+                    >
+                      <LogIn className="w-3.5 h-3.5" />
+                      <span>
+                        {signingInEmployee
+                          ? 'Sedang Masuk Otomatis...'
+                          : 'Langsung Masuk dengan Token Baru'}
+                      </span>
+                    </button>
+                  </div>
+                )}
+
+                {activeTokenRequest.status === 'rejected' && (
+                  <p className="text-[11px]">
+                    Hubungi Admin Kepegawaian SMA Negeri 9 Surabaya untuk pemeriksaan data atau
+                    pengaktifan akses masuk Anda.
+                  </p>
                 )}
               </div>
             )}
@@ -2096,10 +2538,18 @@ export default function App() {
     );
   }
 
+  const pendingTokenRequestsCount = tokenRequests.filter((r) => r.status === 'pending').length;
+
   const navItems: Array<{ key: NavTab; label: string }> = [
     { key: 'presensi', label: 'Presensi' },
     { key: 'repositori', label: 'Repositori' },
-    { key: 'pegawai', label: 'Pegawai' },
+    {
+      key: 'pegawai',
+      label:
+        isAdmin && pendingTokenRequestsCount > 0
+          ? `Pegawai (${pendingTokenRequestsCount})`
+          : 'Pegawai',
+    },
     { key: 'kop_backup', label: 'Kop & Backup' },
     { key: 'profil', label: 'Profil & WFH' },
   ];
@@ -2172,6 +2622,26 @@ export default function App() {
       </div>
 
       <main className="max-w-6xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8 flex-1 space-y-6">
+        {isAdmin && pendingTokenRequestsCount > 0 && activeNav !== 'pegawai' && (
+          <div className="px-4 py-3 rounded-xl border bg-amber-50 border-amber-300 text-amber-950 text-xs flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <KeyRound className="w-4 h-4 text-amber-700 shrink-0" />
+              <span>
+                Ada <strong>{pendingTokenRequestsCount} permintaan token masuk baru</strong> dari
+                pegawai yang tokennya tidak cocok. Tempelkan token baru agar pegawai langsung bisa
+                login.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setActiveNav('pegawai')}
+              className="px-3.5 py-1.5 font-semibold text-white bg-amber-700 hover:bg-amber-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
+            >
+              Tempelkan Token Baru
+            </button>
+          </div>
+        )}
+
         {toastMsg && (
           <div
             className={`px-4 py-3 rounded-xl border text-xs flex items-center justify-between gap-4 ${
@@ -2398,6 +2868,7 @@ export default function App() {
           <EmployeeDbPanel
             employees={employees}
             allUsers={allUsers}
+            tokenRequests={tokenRequests}
             isAdmin={isAdmin}
             defaultWorkcode={schoolConfig.workcode || DEFAULT_WORKCODE}
             onAddOrUpdateEmployee={handleAddOrUpdateEmployee}
@@ -2410,6 +2881,9 @@ export default function App() {
             onToggleEmployeeLoginEnabled={handleToggleEmployeeLoginEnabled}
             onBulkToggleLoginEnabled={handleBulkToggleLoginEnabled}
             onAdminResetEmployeeCredentials={handleAdminResetEmployeeCredentials}
+            onFulfillTokenRequest={handleFulfillTokenRequest}
+            onRejectTokenRequest={handleRejectTokenRequest}
+            onDeleteTokenRequest={handleDeleteTokenRequest}
           />
         )}
 

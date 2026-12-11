@@ -16,6 +16,7 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  Send,
   ShieldCheck,
   ShieldOff,
   Trash2,
@@ -24,8 +25,9 @@ import {
   Users,
   Wand2,
   X,
+  XCircle,
 } from 'lucide-react';
-import { EmployeeRecord, UserProfile } from '../types/attendance';
+import { EmployeeRecord, TokenRequest, UserProfile } from '../types/attendance';
 import { FIREBASE_AUTH_PROVIDERS_URL } from '../lib/firebase';
 import {
   DEFAULT_EMPLOYEE_EMAIL_DOMAIN,
@@ -81,6 +83,13 @@ interface EmployeeDbPanelProps {
       domain?: string;
     }
   ) => Promise<{ ok: boolean; email: string; uid?: string; error?: string; code?: string }>;
+  tokenRequests: TokenRequest[];
+  onFulfillTokenRequest: (
+    req: TokenRequest,
+    customToken: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  onRejectTokenRequest: (req: TokenRequest) => Promise<void>;
+  onDeleteTokenRequest: (reqId: string) => Promise<void>;
 }
 
 interface UnifiedEmployeeUserRow {
@@ -152,6 +161,10 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
   onToggleEmployeeLoginEnabled,
   onBulkToggleLoginEnabled,
   onAdminResetEmployeeCredentials,
+  tokenRequests,
+  onFulfillTokenRequest,
+  onRejectTokenRequest,
+  onDeleteTokenRequest,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [subTab, setSubTab] = useState<'master' | 'users'>('master');
@@ -250,6 +263,89 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
     token?: string;
     providerDisabled?: boolean;
   } | null>(null);
+
+  // Antrean Permintaan Token Otomatis dari Pegawai
+  const [requestTokenDrafts, setRequestTokenDrafts] = useState<Record<string, string>>({});
+  const [processingTokenReqId, setProcessingTokenReqId] = useState<string | null>(null);
+  const [tokenReqError, setTokenReqError] = useState<Record<string, string>>({});
+  const [tokenReqNotice, setTokenReqNotice] = useState<string | null>(null);
+
+  const sortedTokenRequests = useMemo(() => {
+    const rank = (s: TokenRequest['status']) =>
+      s === 'pending' ? 0 : s === 'fulfilled' ? 1 : s === 'claimed' ? 2 : 3;
+    const toMs = (val: unknown): number => {
+      if (!val) return 0;
+      if (typeof val === 'number') return val;
+      if (typeof val === 'string') return Date.parse(val) || 0;
+      if (typeof val === 'object' && val !== null && 'toMillis' in val && typeof (val as { toMillis: unknown }).toMillis === 'function') {
+        return (val as { toMillis: () => number }).toMillis();
+      }
+      return 0;
+    };
+    return [...tokenRequests].sort((a, b) => {
+      const diff = rank(a.status) - rank(b.status);
+      if (diff !== 0) return diff;
+      return toMs(b.updatedAt ?? b.createdAt) - toMs(a.updatedAt ?? a.createdAt);
+    });
+  }, [tokenRequests]);
+
+  const pendingTokenReqCount = useMemo(
+    () => tokenRequests.filter((r) => r.status === 'pending').length,
+    [tokenRequests]
+  );
+
+  const getTokenDraft = (reqId: string) => {
+    const existing = requestTokenDrafts[reqId];
+    if (typeof existing === 'string') return existing;
+    return '';
+  };
+
+  const handleRandomizeRequestToken = (reqId: string) => {
+    const fresh = generateEmployeeLoginToken();
+    setRequestTokenDrafts((prev) => ({ ...prev, [reqId]: fresh }));
+    setTokenReqError((prev) => {
+      const next = { ...prev };
+      delete next[reqId];
+      return next;
+    });
+  };
+
+  const handleFulfillRequestClick = async (req: TokenRequest) => {
+    const rawDraft = getTokenDraft(req.id).trim();
+    const tokenToApply = normalizeLoginToken(rawDraft || generateEmployeeLoginToken());
+    if (tokenToApply.length < 6) {
+      setTokenReqError((prev) => ({
+        ...prev,
+        [req.id]: 'Token minimal 6 karakter sebelum ditempelkan ke akun pegawai.',
+      }));
+      return;
+    }
+
+    setRequestTokenDrafts((prev) => ({ ...prev, [req.id]: tokenToApply }));
+    setProcessingTokenReqId(req.id);
+    setTokenReqError((prev) => {
+      const next = { ...prev };
+      delete next[req.id];
+      return next;
+    });
+    setTokenReqNotice(null);
+
+    try {
+      const res = await onFulfillTokenRequest(req, tokenToApply);
+      if (!res.ok) {
+        setTokenReqError((prev) => ({
+          ...prev,
+          [req.id]: res.error || 'Gagal menempelkan token baru.',
+        }));
+      } else {
+        setTokenReqNotice(
+          `Token baru (${tokenToApply}) berhasil ditempelkan untuk ID ${req.employeeId}. Layar pegawai otomatis login.`
+        );
+      }
+    } finally {
+      setProcessingTokenReqId(null);
+    }
+  };
 
   const existingEmailsList = useMemo(() => {
     const combined = new Set<string>();
@@ -1452,6 +1548,163 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
           </form>
         )}
       </div>
+
+      {/* Antrean Permintaan Token Pegawai (Tempelkan Token -> Otomatis Login) */}
+      {sortedTokenRequests.length > 0 && (
+        <div className="bg-white border border-amber-300 rounded-xl overflow-hidden shadow-xs">
+          <div className="px-5 py-3.5 bg-amber-50/90 border-b border-amber-200 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <KeyRound className="w-4 h-4 text-amber-700 mt-0.5 shrink-0" />
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  Antrean Permintaan Token Pegawai
+                  {pendingTokenReqCount > 0 && (
+                    <span className="ml-2 font-mono text-xs font-semibold text-amber-800">
+                      ({pendingTokenReqCount} Menunggu Token)
+                    </span>
+                  )}
+                </h3>
+                <p className="text-[11px] text-slate-600 mt-0.5">
+                  Tempelkan token baru (atau klik Acak Token) lalu tekan{' '}
+                  <strong>Tempelkan &amp; Aktifkan Login</strong>. Halaman login pegawai akan
+                  otomatis terisi dan langsung masuk.
+                </p>
+              </div>
+            </div>
+          </div>
+
+          {tokenReqNotice && (
+            <div className="px-5 py-2.5 bg-emerald-50 border-b border-emerald-200 text-xs text-emerald-900 flex items-center justify-between gap-2">
+              <span>{tokenReqNotice}</span>
+              <button
+                type="button"
+                onClick={() => setTokenReqNotice(null)}
+                className="text-emerald-700 hover:text-emerald-900"
+                aria-label="Tutup notifikasi"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          <div className="divide-y divide-slate-100">
+            {sortedTokenRequests.map((req) => {
+              const matchedEmp = employees.find(
+                (e) =>
+                  normalizeEmployeeIdUsername(e.nip) ===
+                  normalizeEmployeeIdUsername(req.employeeId)
+              );
+              const draftToken = getTokenDraft(req.id);
+              const errMsg = tokenReqError[req.id];
+              const isBusy = processingTokenReqId === req.id;
+
+              return (
+                <div
+                  key={req.id}
+                  className={`px-5 py-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3 ${
+                    req.status === 'pending' ? 'bg-amber-50/30' : 'bg-white'
+                  }`}
+                >
+                  <div className="space-y-1 min-w-0">
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span className="font-semibold text-slate-900">
+                        {matchedEmp ? matchedEmp.name : 'ID Pegawai'}
+                      </span>
+                      {matchedEmp?.jabatan && (
+                        <span className="text-slate-500">· {matchedEmp.jabatan}</span>
+                      )}
+                      <span className="font-mono font-semibold text-slate-800 bg-slate-100 px-2 py-0.5 rounded">
+                        ID: {req.employeeId}
+                      </span>
+                      {req.status === 'pending' && (
+                        <span className="text-[11px] font-semibold text-amber-800">
+                          Menunggu Token Baru
+                        </span>
+                      )}
+                      {req.status === 'fulfilled' && (
+                        <span className="text-[11px] font-semibold text-blue-700">
+                          Token Ditempelkan · Menunggu Auto-Login
+                        </span>
+                      )}
+                      {req.status === 'claimed' && (
+                        <span className="text-[11px] font-semibold text-emerald-700">
+                          Sudah Login Otomatis
+                        </span>
+                      )}
+                      {req.status === 'rejected' && (
+                        <span className="text-[11px] font-semibold text-red-700">Ditolak Admin</span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-slate-600">
+                      Alasan: <span className="text-slate-800">{req.reason || '-'}</span>
+                      {req.reviewedBy && (
+                        <span className="ml-2 text-slate-400">· Admin: {req.reviewedBy}</span>
+                      )}
+                    </p>
+                    {errMsg && <p className="text-[11px] text-red-700 font-medium">{errMsg}</p>}
+                  </div>
+
+                  {req.status === 'pending' ? (
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <input
+                        type="text"
+                        value={draftToken}
+                        onChange={(e) => {
+                          const val = e.target.value.toUpperCase();
+                          setRequestTokenDrafts((prev) => ({ ...prev, [req.id]: val }));
+                        }}
+                        placeholder="Tempel token (atau klik Acak)"
+                        maxLength={40}
+                        className="px-3 py-1.5 text-xs font-mono uppercase bg-white border border-slate-300 rounded-lg w-52 focus:outline-none focus:ring-2 focus:ring-amber-400"
+                      />
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => handleRandomizeRequestToken(req.id)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Acak Token</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void handleFulfillRequestClick(req)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+                      >
+                        <Send className="w-3.5 h-3.5" />
+                        <span>
+                          {isBusy ? 'Menempelkan...' : 'Tempelkan & Aktifkan Login'}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void onRejectTokenRequest(req)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <XCircle className="w-3.5 h-3.5" />
+                        <span>Tolak</span>
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => void onDeleteTokenRequest(req.id)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Hapus Riwayat</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* Directory View Switch: Master Pegawai OR User Pegawai & Kontrol Masuk */}
       {subTab === 'users' && (

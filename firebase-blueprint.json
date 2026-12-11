@@ -477,6 +477,53 @@
         }
       },
       "required": ["idHash", "authAlias", "loginEnabled", "disabledReason", "tokenVersion", "updatedAt"]
+    },
+    "TokenRequest": {
+      "title": "TokenRequest",
+      "description": "Permintaan penerbitan token masuk baru oleh pegawai ketika token tidak cocok, diproses Admin untuk login otomatis.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^treq_[a-f0-9]{32}$",
+          "maxLength": 128
+        },
+        "idHash": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$",
+          "maxLength": 64
+        },
+        "employeeId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "fulfilled", "claimed", "rejected"]
+        },
+        "issuedToken": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "reviewedBy": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "idHash", "employeeId", "reason", "status", "issuedToken", "reviewedBy", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -491,6 +538,10 @@
     "/loginIndex/{idHash}": {
       "schema": { "$ref": "#/entities/LoginIndexEntry" },
       "description": "Pemetaan hash SHA-256 ID Pegawai ke alias autentikasi aktif serta status aktif/nonaktif login."
+    },
+    "/tokenRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/TokenRequest" },
+      "description": "Antrean permintaan token baru saat token login tidak cocok agar Admin menempelkan token dan pegawai dapat langsung masuk."
     },
     "/settings/{settingId}": {
       "schema": { "$ref": "#/entities/SchoolConfig" },

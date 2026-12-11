@@ -577,3 +577,10 @@ export function buildVersionedAuthAlias(
   const nonce = Math.random().toString(36).slice(2, 6);
   return `id.${cleanKey}.v${safeVersion}.${nonce}@${cleanDomain}`;
 }
+
+export function generateTokenRequestId(): string {
+  const buf = new Uint8Array(16);
+  crypto.getRandomValues(buf);
+  const hex = Array.from(buf, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `treq_${hex}`;
+}

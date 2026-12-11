@@ -240,6 +240,26 @@ service cloud.firestore {
       && data.updatedAt is timestamp;
     }
 
+    function isValidTokenRequest(data, requestId) {
+      return data.keys().hasAll([
+        'id', 'idHash', 'employeeId', 'reason', 'status',
+        'issuedToken', 'reviewedBy', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'id', 'idHash', 'employeeId', 'reason', 'status',
+        'issuedToken', 'reviewedBy', 'createdAt', 'updatedAt'
+      ])
+      && data.id is string && data.id == requestId && data.id.matches('^treq_[a-f0-9]{32}$')
+      && data.idHash is string && data.idHash.matches('^[a-f0-9]{64}$')
+      && data.employeeId is string && data.employeeId.size() >= 1 && data.employeeId.size() <= 40
+      && data.reason is string && data.reason.size() <= 200
+      && data.status in ['pending', 'fulfilled', 'claimed', 'rejected']
+      && data.issuedToken is string && data.issuedToken.size() <= 40
+      && data.reviewedBy is string && data.reviewedBy.size() <= 160
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
     // --- Collection Rules ---
 
     // 1. User Profiles & Locked WFH Home Coordinates
@@ -440,6 +460,50 @@ service cloud.firestore {
         && isValidLoginIndex(incoming(), idHash)
         && incoming().updatedAt == request.time;
       allow delete: if isValidId(idHash) && isAdmin();
+    }
+
+    // 8. Token Requests (Employee requests new token on mismatch -> Admin attaches token -> Auto-login & claim)
+    match /tokenRequests/{requestId} {
+      allow get: if isValidId(requestId) && (
+        isAdmin() ||
+        requestId.matches('^treq_[a-f0-9]{32}$')
+      );
+      allow list: if isBootstrappedAdmin();
+
+      allow create: if isValidId(requestId)
+        && requestId.matches('^treq_[a-f0-9]{32}$')
+        && isValidTokenRequest(incoming(), requestId)
+        && incoming().status == 'pending'
+        && incoming().issuedToken == ''
+        && incoming().reviewedBy == ''
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (!exists(/databases/$(database)/documents/loginIndex/$(incoming().idHash))
+            || get(/databases/$(database)/documents/loginIndex/$(incoming().idHash)).data.loginEnabled == true);
+
+      allow update: if isValidId(requestId)
+        && isValidTokenRequest(incoming(), requestId)
+        && incoming().id == existing().id
+        && incoming().idHash == existing().idHash
+        && incoming().employeeId == existing().employeeId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'issuedToken', 'reviewedBy', 'updatedAt'])
+            && (
+              (incoming().status == 'fulfilled' && incoming().issuedToken.size() >= 6) ||
+              (incoming().status == 'rejected' && incoming().issuedToken == '')
+            )) ||
+          (isProvisionedUser()
+            && existing().status == 'fulfilled'
+            && incoming().status == 'claimed'
+            && incoming().issuedToken == ''
+            && incoming().reviewedBy == existing().reviewedBy
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'issuedToken', 'updatedAt']))
+        );
+
+      allow delete: if isValidId(requestId) && isAdmin();
     }
   }
 }
