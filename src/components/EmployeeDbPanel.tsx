@@ -1,8 +1,9 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Ban,
   CheckCircle2,
+  Clock,
   Copy,
   Download,
   ExternalLink,
@@ -10,7 +11,9 @@ import {
   EyeOff,
   KeyRound,
   Lock,
+  MessageCircle,
   Pencil,
+  Phone,
   Plus,
   Power,
   RefreshCw,
@@ -30,13 +33,17 @@ import {
 import { EmployeeRecord, TokenRequest, UserProfile } from '../types/attendance';
 import { FIREBASE_AUTH_PROVIDERS_URL } from '../lib/firebase';
 import {
+  buildTokenWhatsappMessage,
+  buildTokenWhatsappUrl,
   DEFAULT_EMPLOYEE_EMAIL_DOMAIN,
   DEFAULT_WORKCODE,
   extractUsernameFromEmail,
+  formatCountdownSeconds,
   generateEmployeeIdEmail,
   generateEmployeeLoginToken,
   normalizeEmployeeIdUsername,
   normalizeLoginToken,
+  TOKEN_KEEP_DURATION_MS,
 } from '../lib/geoAndSchedule';
 import { employeesToCsv } from '../lib/zipAndFolderExport';
 
@@ -84,12 +91,19 @@ interface EmployeeDbPanelProps {
     }
   ) => Promise<{ ok: boolean; email: string; uid?: string; error?: string; code?: string }>;
   tokenRequests: TokenRequest[];
+  schoolName: string;
+  publicWebUrl: string;
   onFulfillTokenRequest: (
     req: TokenRequest,
     customToken: string
   ) => Promise<{ ok: boolean; error?: string }>;
   onRejectTokenRequest: (req: TokenRequest) => Promise<void>;
   onDeleteTokenRequest: (reqId: string) => Promise<void>;
+  onUpdateEmployeePhone: (
+    empId: string,
+    phone: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  onClearAdminVisibleToken: (empId: string) => Promise<void>;
 }
 
 interface UnifiedEmployeeUserRow {
@@ -100,6 +114,7 @@ interface UnifiedEmployeeUserRow {
   nip: string;
   unit: string;
   email: string;
+  phone: string;
   username: string;
   uid: string;
   role: 'admin' | 'staff';
@@ -110,6 +125,8 @@ interface UnifiedEmployeeUserRow {
   homeLocked: boolean;
   tokenRequired: boolean;
   hasTokenHash: boolean;
+  adminVisibleToken: string;
+  adminTokenExpiresAt: number;
 }
 
 function parseCsvLines(text: string): string[][] {
@@ -151,6 +168,8 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
   allUsers,
   isAdmin,
   defaultWorkcode,
+  schoolName,
+  publicWebUrl,
   onAddOrUpdateEmployee,
   onBatchUploadEmployees,
   onToggleSecureEmployee,
@@ -165,6 +184,8 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
   onFulfillTokenRequest,
   onRejectTokenRequest,
   onDeleteTokenRequest,
+  onUpdateEmployeePhone,
+  onClearAdminVisibleToken,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [subTab, setSubTab] = useState<'master' | 'users'>('master');
@@ -188,6 +209,7 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
   const [jabatan, setJabatan] = useState('');
   const [golongan, setGolongan] = useState('');
   const [email, setEmail] = useState('');
+  const [phone, setPhone] = useState('');
   const [workcode, setWorkcode] = useState(defaultWorkcode || DEFAULT_WORKCODE);
   const [homeAddress, setHomeAddress] = useState('');
   const [homeLat, setHomeLat] = useState('');
@@ -210,6 +232,7 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
   const [editJabatan, setEditJabatan] = useState('');
   const [editGolongan, setEditGolongan] = useState('');
   const [editEmail, setEditEmail] = useState('');
+  const [editPhone, setEditPhone] = useState('');
   const [editWorkcode, setEditWorkcode] = useState(DEFAULT_WORKCODE);
   const [editHomeAddress, setEditHomeAddress] = useState('');
   const [editHomeLat, setEditHomeLat] = useState('0');
@@ -225,6 +248,8 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
     message: string;
     usernameId?: string;
     token?: string;
+    phone?: string;
+    expiresAt?: number;
     providerDisabled?: boolean;
   } | null>(null);
 
@@ -236,10 +261,12 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
   const [assigningIdsOnly, setAssigningIdsOnly] = useState(false);
   const [batchIdOnlyMsg, setBatchIdOnlyMsg] = useState<string | null>(null);
   const [batchProgress, setBatchProgress] = useState<{ done: number; total: number } | null>(null);
+  const [batchTokensExpiresAt, setBatchTokensExpiresAt] = useState<number>(0);
   const [provisionedResults, setProvisionedResults] = useState<
     Array<{
       nip: string;
       name: string;
+      phone: string;
       usernameId: string;
       token: string;
       status: 'Berhasil' | 'Gagal';
@@ -261,8 +288,15 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
     message: string;
     usernameId?: string;
     token?: string;
+    phone?: string;
+    expiresAt?: number;
     providerDisabled?: boolean;
   } | null>(null);
+
+  // Live 3-Minute Token Keep Countdown & WhatsApp Drafts
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [waPhoneDrafts, setWaPhoneDrafts] = useState<Record<string, string>>({});
+  const [savingWaEmpId, setSavingWaEmpId] = useState<string | null>(null);
 
   // Antrean Permintaan Token Otomatis dari Pegawai
   const [requestTokenDrafts, setRequestTokenDrafts] = useState<Record<string, string>>({});
@@ -339,11 +373,62 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
         }));
       } else {
         setTokenReqNotice(
-          `Token baru (${tokenToApply}) berhasil ditempelkan untuk ID ${req.employeeId}. Layar pegawai otomatis login.`
+          `Token baru (${tokenToApply}) berhasil ditempelkan untuk ID ${req.employeeId} (ditampilkan 3 menit di menu Admin & siap kirim WA). Layar pegawai otomatis login.`
         );
       }
     } finally {
       setProcessingTokenReqId(null);
+    }
+  };
+
+  const activeKeepEmployees = useMemo(() => {
+    return employees
+      .filter(
+        (e) =>
+          Boolean(e.adminVisibleToken && e.adminVisibleToken.trim().length > 0) &&
+          typeof e.adminTokenExpiresAt === 'number' &&
+          e.adminTokenExpiresAt > nowMs
+      )
+      .sort((a, b) => (b.adminTokenExpiresAt ?? 0) - (a.adminTokenExpiresAt ?? 0));
+  }, [employees, nowMs]);
+
+  const hasAnyActiveKeepTimer =
+    activeKeepEmployees.length > 0 ||
+    Boolean(singleCredFeedback?.expiresAt && singleCredFeedback.expiresAt > nowMs) ||
+    Boolean(resetFeedback?.expiresAt && resetFeedback.expiresAt > nowMs) ||
+    batchTokensExpiresAt > nowMs;
+
+  useEffect(() => {
+    if (!hasAnyActiveKeepTimer) return;
+    const timer = setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [hasAnyActiveKeepTimer]);
+
+  const getEmployeePhoneDraft = (empId: string, savedPhone?: string) => {
+    if (Object.prototype.hasOwnProperty.call(waPhoneDrafts, empId)) {
+      return waPhoneDrafts[empId];
+    }
+    return savedPhone || '';
+  };
+
+  const handleSaveInlineWaPhone = async (empId: string, savedPhone?: string) => {
+    const nextPhone = getEmployeePhoneDraft(empId, savedPhone).trim();
+    setSavingWaEmpId(empId);
+    try {
+      const res = await onUpdateEmployeePhone(empId, nextPhone);
+      if (res.ok) {
+        setFeedback(
+          nextPhone
+            ? `Nomor WhatsApp (${nextPhone}) berhasil disimpan.`
+            : 'Nomor WhatsApp dikosongkan.'
+        );
+      } else if (res.error) {
+        setFeedback(res.error);
+      }
+    } finally {
+      setSavingWaEmpId(null);
     }
   };
 
@@ -397,6 +482,7 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
       const safeFallbackEmailUser =
         activeEmail && !activeEmail.startsWith('id.') ? extractUsernameFromEmail(activeEmail) : '';
       const idUsername = normalizeEmployeeIdUsername(emp.nip) || safeFallbackEmailUser;
+      const empExpiresAt = typeof emp.adminTokenExpiresAt === 'number' ? emp.adminTokenExpiresAt : 0;
 
       rows.push({
         key: `emp_${emp.id}`,
@@ -406,6 +492,7 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
         nip: emp.nip || matchedUser?.nip || '-',
         unit: emp.jabatan || matchedUser?.unit || '-',
         email: activeEmail,
+        phone: emp.phone || '',
         username: idUsername,
         uid: emp.authUid || matchedUser?.uid || '',
         role,
@@ -416,6 +503,8 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
         homeLocked: Boolean(matchedUser?.homeLocked ?? emp.homeLocked),
         tokenRequired: Boolean(emp.tokenRequired),
         hasTokenHash: Boolean(emp.loginTokenHash),
+        adminVisibleToken: emp.adminVisibleToken || '',
+        adminTokenExpiresAt: empExpiresAt,
       });
     }
 
@@ -432,6 +521,7 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
         nip: u.nip || '-',
         unit: u.unit || '-',
         email: u.email || '',
+        phone: '',
         username: normalizeEmployeeIdUsername(u.nip || '') || safeFallbackEmailUser,
         uid: u.uid,
         role: u.role,
@@ -443,6 +533,8 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
         homeLocked: Boolean(u.homeLocked),
         tokenRequired: false,
         hasTokenHash: false,
+        adminVisibleToken: '',
+        adminTokenExpiresAt: 0,
       });
     }
 
@@ -493,6 +585,7 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
         jabatan: 'Guru Matematika',
         golongan: 'IV/a',
         email: 'budi.santoso@sman9sby.sch.id',
+        phone: '081234567890',
         workcode: DEFAULT_WORKCODE,
         homeAddress: 'Jl. Dharmawangsa No. 12, Gubeng, Surabaya',
         homeLat: -7.2745,
@@ -507,6 +600,7 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
         jabatan: 'Guru Bahasa Indonesia',
         golongan: 'III/b',
         email: 'siti.rahmawati@sman9sby.sch.id',
+        phone: '081398765432',
         workcode: DEFAULT_WORKCODE,
         homeAddress: 'Jl. Ketintang Baru No. 8, Gayungan, Surabaya',
         homeLat: -7.3141,
@@ -563,6 +657,7 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
                 jabatan: String(item.jabatan || 'Guru / Staf').trim().slice(0, 80),
                 golongan: String(item.golongan || '-').trim().slice(0, 40),
                 email: String(item.email || '').trim().slice(0, 160),
+                phone: String(item.phone || '').trim().slice(0, 30),
                 workcode: String(item.workcode || DEFAULT_WORKCODE).trim().slice(0, 80),
                 homeAddress: String(item.homeAddress || '').trim().slice(0, 260),
                 homeLat: lat,
@@ -590,6 +685,7 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
           const iJab = colIdx(['jabatan', 'mapel', 'unit']);
           const iGol = colIdx(['golongan', 'pangkat', 'status']);
           const iEmail = colIdx(['email', 'surel']);
+          const iPhone = colIdx(['wa', 'whatsapp', 'hp', 'telp', 'telepon', 'phone']);
           const iWc = colIdx(['workcode', 'kode']);
           const iAddr = colIdx(['alamat', 'address']);
           const iLat = colIdx(['lat']);
@@ -613,6 +709,7 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
               jabatan: (iJab >= 0 ? row[iJab] : 'Guru / Pegawai').trim().slice(0, 80) || 'Guru / Pegawai',
               golongan: (iGol >= 0 ? row[iGol] : '-').trim().slice(0, 40) || '-',
               email: (iEmail >= 0 ? row[iEmail] : '').trim().slice(0, 160),
+              phone: (iPhone >= 0 ? row[iPhone] : '').trim().slice(0, 30),
               workcode:
                 (iWc >= 0 ? row[iWc] : DEFAULT_WORKCODE).trim().slice(0, 80) || DEFAULT_WORKCODE,
               homeAddress: (iAddr >= 0 ? row[iAddr] : '').trim().slice(0, 260),
@@ -668,6 +765,7 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
       jabatan: jabatan.trim().slice(0, 80) || 'Guru / Staf',
       golongan: golongan.trim().slice(0, 40) || '-',
       email: finalEmail.slice(0, 160),
+      phone: phone.trim().slice(0, 30),
       workcode: workcode.trim().slice(0, 80) || DEFAULT_WORKCODE,
       homeAddress: homeAddress.trim().slice(0, 260),
       homeLat: safeLat,
@@ -683,7 +781,7 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
     if (addAutoAccount && tokenToSet.length >= 6) {
       const provRes = await onProvisionEmployeeAccount(empPayload, cleanNip, tokenToSet);
       if (provRes.ok) {
-        extraMsg = ` Akun login aktif — Username (ID Pegawai): ${normalizeEmployeeIdUsername(cleanNip)} · Password (Token): ${tokenToSet}`;
+        extraMsg = ` Akun login aktif — Username (ID Pegawai): ${normalizeEmployeeIdUsername(cleanNip)} · Password (Token): ${tokenToSet} (tampil 3 menit di menu Admin & siap kirim WA)`;
       } else {
         extraMsg = ` Catatan akun login: ${provRes.error}`;
       }
@@ -694,6 +792,7 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
     setJabatan('');
     setGolongan('');
     setEmail('');
+    setPhone('');
     setHomeAddress('');
     setHomeLat('');
     setHomeLng('');
@@ -719,6 +818,7 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
     setEditJabatan(emp.jabatan);
     setEditGolongan(emp.golongan);
     setEditEmail(emp.email);
+    setEditPhone(emp.phone || '');
     setEditWorkcode(emp.workcode || defaultWorkcode || DEFAULT_WORKCODE);
     setEditHomeAddress(emp.homeAddress || '');
     setEditHomeLat(String(emp.homeLat ?? 0));
@@ -756,6 +856,7 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
       jabatan: editJabatan.trim().slice(0, 80) || 'Guru / Staf',
       golongan: editGolongan.trim().slice(0, 40) || '-',
       email: internalEmail,
+      phone: editPhone.trim().slice(0, 30),
       workcode: editWorkcode.trim().slice(0, 80) || DEFAULT_WORKCODE,
       homeAddress: editHomeAddress.trim().slice(0, 260),
       homeLat: safeLat,
@@ -835,6 +936,8 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
           message: 'Akun masuk (ID Pegawai & Token) berhasil dibuat oleh Admin.',
           usernameId: normalizeEmployeeIdUsername(targetEmployeeId),
           token: tokenVal,
+          phone: editPhone.trim() || existingEmp.phone || '',
+          expiresAt: Date.now() + TOKEN_KEEP_DURATION_MS,
         });
       } else {
         setSingleCredFeedback({
@@ -883,11 +986,13 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
     setBatchProviderDisabled(false);
     setBatchIdOnlyMsg(null);
     setProvisionedResults([]);
+    setBatchTokensExpiresAt(0);
     setBatchProgress({ done: 0, total: unprovisionedEmployees.length });
 
     const results: Array<{
       nip: string;
       name: string;
+      phone: string;
       usernameId: string;
       token: string;
       status: 'Berhasil' | 'Gagal';
@@ -903,6 +1008,7 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
       results.push({
         nip: emp.nip,
         name: emp.name,
+        phone: emp.phone || '',
         usernameId,
         token: empToken,
         status: res.ok ? 'Berhasil' : 'Gagal',
@@ -921,6 +1027,9 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
     }
 
     setProvisionedResults(results);
+    if (results.some((r) => r.status === 'Berhasil')) {
+      setBatchTokensExpiresAt(Date.now() + TOKEN_KEEP_DURATION_MS);
+    }
     setBatchProvisioning(false);
   };
 
@@ -1092,9 +1201,11 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
           setResetFeedback({
             ok: true,
             message:
-              'Token baru berhasil diterbitkan pada ID Pegawai yang sama. Sesi lama telah dicabut dan riwayat presensi tetap terjaga.',
+              'Token baru berhasil diterbitkan pada ID Pegawai yang sama. Sesi lama telah dicabut dan token aktif ditampilkan 3 menit untuk dikirim via WhatsApp.',
             usernameId: nextUsername,
             token: cleanToken,
+            phone: resetTarget.phone || resetTarget.emp?.phone || '',
+            expiresAt: Date.now() + TOKEN_KEEP_DURATION_MS,
           });
         } else if (mode === 'revoke_and_disable') {
           setResetFeedback({
@@ -1430,6 +1541,19 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
               />
             </div>
             <div>
+              <label className="block font-medium text-slate-700 mb-1">
+                No. WhatsApp / HP (Opsional, untuk kirim Token)
+              </label>
+              <input
+                type="tel"
+                value={phone}
+                onChange={(e) => setPhone(e.target.value)}
+                maxLength={30}
+                placeholder="081234567890"
+                className="w-full px-3 py-1.5 bg-white border border-slate-200 rounded-lg font-mono"
+              />
+            </div>
+            <div>
               <label className="block font-medium text-slate-700 mb-1">Workcode</label>
               <input
                 type="text"
@@ -1439,7 +1563,7 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
                 className="w-full px-3 py-1.5 bg-white border border-slate-200 rounded-lg font-mono"
               />
             </div>
-            <div className="sm:col-span-3">
+            <div>
               <label className="block font-medium text-slate-700 mb-1">Alamat Rumah (Opsional)</label>
               <input
                 type="text"
@@ -1548,6 +1672,131 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
           </form>
         )}
       </div>
+
+      {/* Token Aktif di Menu Admin (Keep 3 Menit & Kirim via WA) */}
+      {activeKeepEmployees.length > 0 && (
+        <div className="bg-white border border-emerald-300 rounded-xl overflow-hidden shadow-xs">
+          <div className="px-5 py-3.5 bg-emerald-50/90 border-b border-emerald-200 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <MessageCircle className="w-4 h-4 text-emerald-700 mt-0.5 shrink-0" />
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  Token Pegawai Aktif di Menu Admin
+                  <span className="ml-2 font-mono text-xs font-semibold text-emerald-800">
+                    ({activeKeepEmployees.length} Token · Keep 3 Menit)
+                  </span>
+                </h3>
+                <p className="text-[11px] text-slate-600 mt-0.5">
+                  Token pembaruan otomatis tampil di menu Admin selama 3 menit agar mudah
+                  dikirimkan via WhatsApp ke pegawai terkait, lalu otomatis dibersihkan dari
+                  tampilan &amp; database setelah waktu habis.
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="divide-y divide-slate-100">
+            {activeKeepEmployees.map((emp) => {
+              const expiresAt = emp.adminTokenExpiresAt ?? 0;
+              const remainSec = Math.max(0, Math.ceil((expiresAt - nowMs) / 1000));
+              const usernameId = normalizeEmployeeIdUsername(emp.nip) || emp.nip;
+              const draftPhone = getEmployeePhoneDraft(emp.id, emp.phone);
+              const isPhoneDirty = draftPhone.trim() !== (emp.phone || '').trim();
+              const activePhone = draftPhone.trim() || emp.phone || '';
+              const waUrl = buildTokenWhatsappUrl({
+                phone: activePhone,
+                employeeName: emp.name,
+                employeeId: usernameId,
+                token: emp.adminVisibleToken || '',
+                schoolName,
+                appUrl: publicWebUrl,
+              });
+              const waMsg = buildTokenWhatsappMessage({
+                employeeName: emp.name,
+                employeeId: usernameId,
+                token: emp.adminVisibleToken || '',
+                schoolName,
+                appUrl: publicWebUrl,
+              });
+
+              return (
+                <div
+                  key={emp.id}
+                  className="px-5 py-3.5 flex flex-col xl:flex-row xl:items-center justify-between gap-3 bg-white"
+                >
+                  <div className="space-y-1 min-w-0">
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span className="font-semibold text-slate-900">{emp.name}</span>
+                      {emp.jabatan && <span className="text-slate-500">· {emp.jabatan}</span>}
+                      <span className="font-mono font-semibold text-slate-800 bg-slate-100 px-2 py-0.5 rounded">
+                        ID: {usernameId}
+                      </span>
+                      <span className="font-mono font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded">
+                        Token: {emp.adminVisibleToken}
+                      </span>
+                      <span className="inline-flex items-center gap-1 font-mono text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded tabular-nums">
+                        <Clock className="w-3 h-3" />
+                        <span>{formatCountdownSeconds(remainSec)}</span>
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <div className="relative">
+                      <Phone className="w-3 h-3 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="tel"
+                        value={draftPhone}
+                        onChange={(e) =>
+                          setWaPhoneDrafts((prev) => ({ ...prev, [emp.id]: e.target.value }))
+                        }
+                        placeholder="No. WA (08...)"
+                        maxLength={30}
+                        className="pl-7 pr-2.5 py-1.5 text-xs font-mono bg-slate-50 border border-slate-300 rounded-lg w-40 focus:outline-none focus:ring-2 focus:ring-emerald-400"
+                      />
+                    </div>
+                    {isPhoneDirty && (
+                      <button
+                        type="button"
+                        disabled={savingWaEmpId === emp.id}
+                        onClick={() => void handleSaveInlineWaPhone(emp.id, emp.phone)}
+                        className="px-2.5 py-1.5 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-lg transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+                      >
+                        {savingWaEmpId === emp.id ? 'Menyimpan...' : 'Simpan WA'}
+                      </button>
+                    )}
+                    <a
+                      href={waUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <MessageCircle className="w-3.5 h-3.5" />
+                      <span>Kirim via WA</span>
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyText(waMsg, `wa_${emp.id}`)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                      <span>{copiedKey === `wa_${emp.id}` ? 'Tersalin' : 'Salin Pesan WA'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void onClearAdminVisibleToken(emp.id)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                      <span>Tutup</span>
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* Antrean Permintaan Token Pegawai (Tempelkan Token -> Otomatis Login) */}
       {sortedTokenRequests.length > 0 && (
@@ -1688,7 +1937,38 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
                       </button>
                     </div>
                   ) : (
-                    <div className="flex items-center gap-2 shrink-0">
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      {matchedEmp?.adminVisibleToken &&
+                        (matchedEmp.adminTokenExpiresAt ?? 0) > nowMs && (
+                          <>
+                            <span className="font-mono text-[11px] font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-1 rounded">
+                              {matchedEmp.adminVisibleToken} ·{' '}
+                              {formatCountdownSeconds(
+                                Math.max(
+                                  0,
+                                  Math.ceil(((matchedEmp.adminTokenExpiresAt ?? 0) - nowMs) / 1000)
+                                )
+                              )}
+                            </span>
+                            <a
+                              href={buildTokenWhatsappUrl({
+                                phone: matchedEmp.phone,
+                                employeeName: matchedEmp.name,
+                                employeeId:
+                                  normalizeEmployeeIdUsername(matchedEmp.nip) || req.employeeId,
+                                token: matchedEmp.adminVisibleToken,
+                                schoolName,
+                                appUrl: publicWebUrl,
+                              })}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                            >
+                              <MessageCircle className="w-3.5 h-3.5" />
+                              <span>Kirim via WA</span>
+                            </a>
+                          </>
+                        )}
                       <button
                         type="button"
                         onClick={() => void onDeleteTokenRequest(req.id)}
@@ -1839,6 +2119,12 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
                             )}
                           </p>
                           <p className="text-slate-500 text-[11px]">{row.unit}</p>
+                          {row.phone && (
+                            <p className="text-emerald-700 font-mono text-[11px] inline-flex items-center gap-1 mt-0.5">
+                              <Phone className="w-3 h-3" />
+                              <span>{row.phone}</span>
+                            </p>
+                          )}
                         </td>
                         <td className="py-2.5 px-4">
                           {row.username && row.username !== '-' ? (
@@ -1912,6 +2198,32 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
                           <p className="text-[11px] font-mono text-slate-400">
                             {row.uid ? `UID: ${row.uid.slice(0, 12)}…` : 'UID belum terbuat'}
                           </p>
+                          {row.adminVisibleToken && row.adminTokenExpiresAt > nowMs && (
+                            <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                              <span className="font-mono text-[10px] font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded">
+                                {row.adminVisibleToken} ·{' '}
+                                {formatCountdownSeconds(
+                                  Math.max(0, Math.ceil((row.adminTokenExpiresAt - nowMs) / 1000))
+                                )}
+                              </span>
+                              <a
+                                href={buildTokenWhatsappUrl({
+                                  phone: row.phone,
+                                  employeeName: row.name,
+                                  employeeId: row.username !== '-' ? row.username : row.nip,
+                                  token: row.adminVisibleToken,
+                                  schoolName,
+                                  appUrl: publicWebUrl,
+                                })}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded whitespace-nowrap shrink-0"
+                              >
+                                <MessageCircle className="w-2.5 h-2.5" />
+                                <span>Kirim WA</span>
+                              </a>
+                            </div>
+                          )}
                         </td>
                         <td className="py-2.5 px-4 whitespace-nowrap">
                           {row.homeLocked ? (
@@ -2027,6 +2339,7 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
                       <p className="font-medium text-slate-900">{emp.name}</p>
                       <p className="text-slate-500 font-mono text-[11px]">
                         Username: {normalizeEmployeeIdUsername(emp.nip) || '-'}
+                        {emp.phone ? ` · WA: ${emp.phone}` : ''}
                         {emp.loginEnabled === false ? (
                           <span className="ml-2 font-sans text-red-700 font-semibold">
                             · Akses Dinonaktifkan
@@ -2039,6 +2352,32 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
                           )
                         )}
                       </p>
+                      {emp.adminVisibleToken && (emp.adminTokenExpiresAt ?? 0) > nowMs && (
+                        <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                          <span className="font-mono text-[10px] font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded">
+                            Token: {emp.adminVisibleToken} ·{' '}
+                            {formatCountdownSeconds(
+                              Math.max(0, Math.ceil(((emp.adminTokenExpiresAt ?? 0) - nowMs) / 1000))
+                            )}
+                          </span>
+                          <a
+                            href={buildTokenWhatsappUrl({
+                              phone: emp.phone,
+                              employeeName: emp.name,
+                              employeeId: normalizeEmployeeIdUsername(emp.nip) || emp.nip,
+                              token: emp.adminVisibleToken,
+                              schoolName,
+                              appUrl: publicWebUrl,
+                            })}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded whitespace-nowrap shrink-0"
+                          >
+                            <MessageCircle className="w-2.5 h-2.5" />
+                            <span>Kirim WA</span>
+                          </a>
+                        </div>
+                      )}
                     </td>
                     <td className="py-2.5 px-4 text-slate-700">
                       {emp.jabatan} · <span className="font-mono">{emp.golongan}</span>
@@ -2199,6 +2538,19 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
                   />
                 </div>
                 <div className="sm:col-span-2">
+                  <label className="block font-medium text-slate-700 mb-1">
+                    No. WhatsApp / HP (untuk Kirim Token)
+                  </label>
+                  <input
+                    type="tel"
+                    value={editPhone}
+                    onChange={(e) => setEditPhone(e.target.value)}
+                    placeholder="081234567890"
+                    maxLength={30}
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
+                  />
+                </div>
+                <div className="sm:col-span-2">
                   <label className="block font-medium text-slate-700 mb-1">Alamat Rumah WFH</label>
                   <input
                     type="text"
@@ -2348,24 +2700,77 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
                           </a>
                         </div>
                       )}
-                      {singleCredFeedback.ok && singleCredFeedback.usernameId && singleCredFeedback.token && (
-                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1 font-mono">
-                          <span>
-                            Username (ID Pegawai): <strong>{singleCredFeedback.usernameId}</strong> ·
-                            Password (Token): <strong>{singleCredFeedback.token}</strong>
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void navigator.clipboard.writeText(
-                                `Username (ID Pegawai): ${singleCredFeedback.usernameId}\nPassword (Token): ${singleCredFeedback.token}`
-                              )
-                            }
-                            className="inline-flex items-center gap-1 px-2 py-0.5 bg-white border border-emerald-300 rounded text-emerald-800 hover:bg-emerald-100"
-                          >
-                            <Copy className="w-3 h-3" />
-                            <span>Salin</span>
-                          </button>
+                      {singleCredFeedback.ok && singleCredFeedback.usernameId && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                          {(singleCredFeedback.expiresAt ?? 0) > nowMs && singleCredFeedback.token ? (
+                            <>
+                              <div className="space-y-0.5 font-mono">
+                                <p>
+                                  Username (ID Pegawai):{' '}
+                                  <strong>{singleCredFeedback.usernameId}</strong> · Password (Token):{' '}
+                                  <strong>{singleCredFeedback.token}</strong>
+                                </p>
+                                <p className="text-[10px] text-amber-800 inline-flex items-center gap-1 font-semibold">
+                                  <Clock className="w-3 h-3" />
+                                  <span>
+                                    Keep Admin:{' '}
+                                    {formatCountdownSeconds(
+                                      Math.max(
+                                        0,
+                                        Math.ceil(
+                                          ((singleCredFeedback.expiresAt ?? 0) - nowMs) / 1000
+                                        )
+                                      )
+                                    )}
+                                  </span>
+                                </p>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <a
+                                  href={buildTokenWhatsappUrl({
+                                    phone: singleCredFeedback.phone || editPhone,
+                                    employeeName: editName,
+                                    employeeId: singleCredFeedback.usernameId,
+                                    token: singleCredFeedback.token,
+                                    schoolName,
+                                    appUrl: publicWebUrl,
+                                  })}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 bg-emerald-700 hover:bg-emerald-800 text-white font-semibold rounded whitespace-nowrap shrink-0"
+                                >
+                                  <MessageCircle className="w-3 h-3" />
+                                  <span>Kirim via WA</span>
+                                </a>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handleCopyText(
+                                      buildTokenWhatsappMessage({
+                                        employeeName: editName,
+                                        employeeId: singleCredFeedback.usernameId || '',
+                                        token: singleCredFeedback.token || '',
+                                        schoolName,
+                                        appUrl: publicWebUrl,
+                                      }),
+                                      'edit_wa_msg'
+                                    )
+                                  }
+                                  className="inline-flex items-center gap-1 px-2 py-1 bg-white border border-emerald-300 rounded text-emerald-800 hover:bg-emerald-100 whitespace-nowrap shrink-0"
+                                >
+                                  <Copy className="w-3 h-3" />
+                                  <span>
+                                    {copiedKey === 'edit_wa_msg' ? 'Tersalin' : 'Salin Pesan WA'}
+                                  </span>
+                                </button>
+                              </div>
+                            </>
+                          ) : (
+                            <p className="text-[11px] text-slate-600">
+                              Masa tampil token 3 menit sudah berakhir dan otomatis dibersihkan dari
+                              tampilan Admin.
+                            </p>
+                          )}
                         </div>
                       )}
                     </div>
@@ -2518,11 +2923,28 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
 
               {provisionedResults.length > 0 && (
                 <div className="border border-slate-200 rounded-lg overflow-hidden">
-                  <div className="px-3.5 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2">
-                    <span className="font-semibold text-slate-900">
-                      Hasil Pembuatan Akun ({provisionedResults.filter((r) => r.status === 'Berhasil').length}/
-                      {provisionedResults.length} berhasil)
-                    </span>
+                  <div className="px-3.5 py-2.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-semibold text-slate-900">
+                        Hasil Pembuatan Akun ({provisionedResults.filter((r) => r.status === 'Berhasil').length}/
+                        {provisionedResults.length} berhasil)
+                      </span>
+                      {batchTokensExpiresAt > nowMs ? (
+                        <span className="inline-flex items-center gap-1 font-mono text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded tabular-nums">
+                          <Clock className="w-3 h-3" />
+                          <span>
+                            Keep{' '}
+                            {formatCountdownSeconds(
+                              Math.max(0, Math.ceil((batchTokensExpiresAt - nowMs) / 1000))
+                            )}
+                          </span>
+                        </span>
+                      ) : (
+                        <span className="text-[11px] font-medium text-slate-500">
+                          Tampilan token 3 menit berakhir
+                        </span>
+                      )}
+                    </div>
                     <button
                       type="button"
                       onClick={handleDownloadProvisionedCsv}
@@ -2540,37 +2962,69 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
                           <th className="py-1.5 px-3">Username (ID Pegawai)</th>
                           <th className="py-1.5 px-3">Password (Token)</th>
                           <th className="py-1.5 px-3">Status</th>
+                          <th className="py-1.5 px-3 text-right">WhatsApp</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
-                        {provisionedResults.map((r, i) => (
-                          <tr key={`${r.nip}_${i}`}>
-                            <td className="py-1.5 px-3 font-medium text-slate-900">{r.name}</td>
-                            <td className="py-1.5 px-3 font-mono font-semibold text-slate-900 tabular-nums">
-                              {r.usernameId}
-                            </td>
-                            <td className="py-1.5 px-3 font-mono text-blue-700 font-semibold">
-                              {r.token}
-                            </td>
-                            <td className="py-1.5 px-3">
-                              <span
-                                className={
-                                  r.status === 'Berhasil'
-                                    ? 'text-emerald-700 font-semibold'
-                                    : 'text-red-700 font-semibold'
-                                }
-                                title={r.note}
-                              >
-                                {r.status}
-                              </span>
-                              {r.note && (
-                                <p className="text-[10px] text-red-600 leading-tight mt-0.5">
-                                  {r.note}
-                                </p>
-                              )}
-                            </td>
-                          </tr>
-                        ))}
+                        {provisionedResults.map((r, i) => {
+                          const isBatchTokenActive = batchTokensExpiresAt > nowMs;
+                          return (
+                            <tr key={`${r.nip}_${i}`}>
+                              <td className="py-1.5 px-3 font-medium text-slate-900">{r.name}</td>
+                              <td className="py-1.5 px-3 font-mono font-semibold text-slate-900 tabular-nums">
+                                {r.usernameId}
+                              </td>
+                              <td className="py-1.5 px-3 font-mono text-blue-700 font-semibold">
+                                {isBatchTokenActive ? (
+                                  r.token
+                                ) : (
+                                  <span className="text-slate-400 font-sans font-normal">
+                                    Kedaluwarsa (&gt;3 mnt)
+                                  </span>
+                                )}
+                              </td>
+                              <td className="py-1.5 px-3">
+                                <span
+                                  className={
+                                    r.status === 'Berhasil'
+                                      ? 'text-emerald-700 font-semibold'
+                                      : 'text-red-700 font-semibold'
+                                  }
+                                  title={r.note}
+                                >
+                                  {r.status}
+                                </span>
+                                {r.note && (
+                                  <p className="text-[10px] text-red-600 leading-tight mt-0.5">
+                                    {r.note}
+                                  </p>
+                                )}
+                              </td>
+                              <td className="py-1.5 px-3 text-right whitespace-nowrap">
+                                {r.status === 'Berhasil' && isBatchTokenActive && r.token ? (
+                                  <a
+                                    href={buildTokenWhatsappUrl({
+                                      phone: r.phone,
+                                      employeeName: r.name,
+                                      employeeId: r.usernameId,
+                                      token: r.token,
+                                      schoolName,
+                                      appUrl: publicWebUrl,
+                                    })}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex items-center gap-1 px-2 py-0.5 font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded"
+                                  >
+                                    <MessageCircle className="w-3 h-3" />
+                                    <span>Kirim WA</span>
+                                  </a>
+                                ) : (
+                                  <span className="text-slate-400">-</span>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
@@ -2824,37 +3278,84 @@ export const EmployeeDbPanel: React.FC<EmployeeDbPanelProps> = ({
                     </div>
                   )}
                   {resetFeedback.ok && resetFeedback.usernameId && (
-                    <div className="p-2.5 rounded bg-white border border-emerald-200 flex flex-wrap items-center justify-between gap-2 font-mono">
-                      <div className="space-y-0.5">
+                    <div className="p-2.5 rounded bg-white border border-emerald-200 flex flex-wrap items-center justify-between gap-2">
+                      <div className="space-y-0.5 font-mono">
                         <p>
                           Username (ID Pegawai): <strong>{resetFeedback.usernameId}</strong>
                         </p>
                         {resetFeedback.token && (
-                          <p>
-                            Password (Token): <strong>{resetFeedback.token}</strong>
-                          </p>
+                          (resetFeedback.expiresAt ?? 0) > nowMs ? (
+                            <>
+                              <p>
+                                Password (Token): <strong>{resetFeedback.token}</strong>
+                              </p>
+                              <p className="text-[10px] text-amber-800 inline-flex items-center gap-1 font-semibold">
+                                <Clock className="w-3 h-3" />
+                                <span>
+                                  Keep Admin:{' '}
+                                  {formatCountdownSeconds(
+                                    Math.max(
+                                      0,
+                                      Math.ceil(((resetFeedback.expiresAt ?? 0) - nowMs) / 1000)
+                                    )
+                                  )}
+                                </span>
+                              </p>
+                            </>
+                          ) : (
+                            <p className="font-sans text-[11px] text-slate-500">
+                              Masa tampil token 3 menit sudah berakhir dan otomatis dibersihkan.
+                            </p>
+                          )
                         )}
                       </div>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void handleCopyText(
-                            [
-                              `Username (ID Pegawai): ${resetFeedback.usernameId}`,
-                              resetFeedback.token ? `Password (Token): ${resetFeedback.token}` : '',
-                            ]
-                              .filter(Boolean)
-                              .join('\n'),
-                            'modal_result'
-                          )
-                        }
-                        className="inline-flex items-center gap-1 px-2.5 py-1 bg-emerald-50 border border-emerald-300 rounded text-emerald-800 hover:bg-emerald-100 whitespace-nowrap shrink-0"
-                      >
-                        <Copy className="w-3 h-3" />
-                        <span>
-                          {copiedKey === 'modal_result' ? 'Tersalin' : 'Salin Kredensial'}
-                        </span>
-                      </button>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {resetFeedback.token && (resetFeedback.expiresAt ?? 0) > nowMs && (
+                          <a
+                            href={buildTokenWhatsappUrl({
+                              phone: resetFeedback.phone || resetTarget.phone,
+                              employeeName: resetTarget.name,
+                              employeeId: resetFeedback.usernameId,
+                              token: resetFeedback.token,
+                              schoolName,
+                              appUrl: publicWebUrl,
+                            })}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 px-2.5 py-1 bg-emerald-700 hover:bg-emerald-800 text-white font-semibold rounded whitespace-nowrap shrink-0"
+                          >
+                            <MessageCircle className="w-3 h-3" />
+                            <span>Kirim via WA</span>
+                          </a>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleCopyText(
+                              resetFeedback.token && (resetFeedback.expiresAt ?? 0) > nowMs
+                                ? buildTokenWhatsappMessage({
+                                    employeeName: resetTarget.name,
+                                    employeeId: resetFeedback.usernameId || '',
+                                    token: resetFeedback.token,
+                                    schoolName,
+                                    appUrl: publicWebUrl,
+                                  })
+                                : `Username (ID Pegawai): ${resetFeedback.usernameId}`,
+                              'modal_result'
+                            )
+                          }
+                          className="inline-flex items-center gap-1 px-2.5 py-1 bg-emerald-50 border border-emerald-300 rounded text-emerald-800 hover:bg-emerald-100 whitespace-nowrap shrink-0"
+                        >
+                          <Copy className="w-3 h-3" />
+                          <span>
+                            {copiedKey === 'modal_result'
+                              ? 'Tersalin'
+                              : resetFeedback.token && (resetFeedback.expiresAt ?? 0) > nowMs
+                              ? 'Salin Pesan WA'
+                              : 'Salin ID'}
+                          </span>
+                        </button>
+                      </div>
                     </div>
                   )}
                 </div>

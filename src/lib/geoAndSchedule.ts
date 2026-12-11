@@ -584,3 +584,63 @@ export function generateTokenRequestId(): string {
   const hex = Array.from(buf, (b) => b.toString(16).padStart(2, '0')).join('');
   return `treq_${hex}`;
 }
+
+export const TOKEN_KEEP_DURATION_MS = 3 * 60 * 1000;
+
+export function formatCountdownSeconds(totalSeconds: number): string {
+  const clamped = Math.max(0, Math.floor(totalSeconds));
+  const mins = Math.floor(clamped / 60);
+  const secs = clamped % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+export function normalizeWhatsappNumber(rawPhone: string): string {
+  const digits = String(rawPhone || '').replace(/\D+/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('0')) {
+    return `62${digits.slice(1)}`.slice(0, 16);
+  }
+  if (digits.startsWith('8')) {
+    return `62${digits}`.slice(0, 16);
+  }
+  return digits.slice(0, 16);
+}
+
+export function buildTokenWhatsappMessage(params: {
+  employeeName: string;
+  employeeId: string;
+  token: string;
+  schoolName?: string;
+  appUrl?: string;
+}): string {
+  const school = params.schoolName || 'SMA Negeri 9 Surabaya';
+  const lines = [
+    `Halo *${params.employeeName || 'Bapak/Ibu Pegawai'}*,`,
+    `Berikut pembaruan akses login *e-Presensi ${school}* Anda:`,
+    '',
+    `Username (ID Pegawai): *${params.employeeId}*`,
+    `Password (Token Baru): *${params.token}*`,
+  ];
+  if (params.appUrl) {
+    lines.push('', `Link Presensi: ${params.appUrl}`);
+  }
+  lines.push('', 'Silakan masuk menggunakan ID Pegawai dan Token baru di atas. Terima kasih.');
+  return lines.join('\n');
+}
+
+export function buildTokenWhatsappUrl(params: {
+  phone?: string;
+  employeeName: string;
+  employeeId: string;
+  token: string;
+  schoolName?: string;
+  appUrl?: string;
+}): string {
+  const waNum = normalizeWhatsappNumber(params.phone || '');
+  const text = buildTokenWhatsappMessage(params);
+  const encoded = encodeURIComponent(text);
+  return waNum.length >= 9
+    ? `https://wa.me/${waNum}?text=${encoded}`
+    : `https://wa.me/?text=${encoded}`;
+}
+

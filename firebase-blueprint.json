@@ -164,6 +164,20 @@
           "maxLength": 160,
           "description": "Email Admin yang terakhir mereset atau mengatur ulang akses masuk"
         },
+        "phone": {
+          "type": "string",
+          "maxLength": 30,
+          "description": "Nomor WhatsApp / HP pegawai untuk pengiriman pembaruan token"
+        },
+        "adminVisibleToken": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Token sementara yang ditampilkan di menu Admin selama 3 menit untuk dikirim via WhatsApp"
+        },
+        "adminTokenExpiresAt": {
+          "type": "number",
+          "description": "Timestamp epoch milidetik batas tampil token sementara di menu Admin (3 menit)"
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"

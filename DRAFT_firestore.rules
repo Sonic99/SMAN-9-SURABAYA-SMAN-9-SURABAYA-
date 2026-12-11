@@ -95,6 +95,7 @@ service cloud.firestore {
         'homeAddress', 'homeLat', 'homeLng', 'homeLocked', 'isSecured',
         'authUid', 'accountProvisioned', 'loginTokenHash', 'tokenRequired',
         'loginEnabled', 'disabledReason', 'tokenVersion', 'lastResetBy',
+        'phone', 'adminVisibleToken', 'adminTokenExpiresAt',
         'createdAt', 'updatedAt'
       ])
       && data.id is string && data.id == empId && isValidId(data.id)
@@ -117,6 +118,9 @@ service cloud.firestore {
       && (!('disabledReason' in data) || (data.disabledReason is string && data.disabledReason.size() <= 160))
       && (!('tokenVersion' in data) || (data.tokenVersion is number && data.tokenVersion >= 1 && data.tokenVersion <= 1000000))
       && (!('lastResetBy' in data) || (data.lastResetBy is string && data.lastResetBy.size() <= 160))
+      && (!('phone' in data) || (data.phone is string && data.phone.size() <= 30))
+      && (!('adminVisibleToken' in data) || (data.adminVisibleToken is string && data.adminVisibleToken.size() <= 40))
+      && (!('adminTokenExpiresAt' in data) || (data.adminTokenExpiresAt is number && data.adminTokenExpiresAt >= 0 && data.adminTokenExpiresAt <= 9999999999999))
       && data.createdAt is timestamp
       && data.updatedAt is timestamp;
     }
@@ -336,17 +340,23 @@ service cloud.firestore {
         && (
           // Action: Unlock or Lock security status
           incoming().diff(existing()).affectedKeys().hasOnly(['isSecured', 'updatedAt']) ||
+          // Action: Update employee WhatsApp / phone number
+          incoming().diff(existing()).affectedKeys().hasOnly(['phone', 'updatedAt']) ||
+          // Action: Update or clear 3-minute Admin visible token
+          incoming().diff(existing()).affectedKeys().hasOnly(['adminVisibleToken', 'adminTokenExpiresAt', 'updatedAt']) ||
           // Action: Provision, reset, disable, or enable employee login credentials
           incoming().diff(existing()).affectedKeys().hasOnly([
             'email', 'authUid', 'accountProvisioned', 'loginTokenHash', 'tokenRequired',
-            'loginEnabled', 'disabledReason', 'tokenVersion', 'lastResetBy', 'updatedAt'
+            'loginEnabled', 'disabledReason', 'tokenVersion', 'lastResetBy',
+            'adminVisibleToken', 'adminTokenExpiresAt', 'updatedAt'
           ]) ||
           // Action: Edit employee details only when not locked, or when explicitly securing
           (existing().isSecured == false && incoming().diff(existing()).affectedKeys().hasOnly([
-            'nip', 'name', 'jabatan', 'golongan', 'email', 'workcode',
+            'nip', 'name', 'jabatan', 'golongan', 'email', 'phone', 'workcode',
             'homeAddress', 'homeLat', 'homeLng', 'homeLocked', 'isSecured',
             'authUid', 'accountProvisioned', 'loginTokenHash', 'tokenRequired',
-            'loginEnabled', 'disabledReason', 'tokenVersion', 'lastResetBy', 'updatedAt'
+            'loginEnabled', 'disabledReason', 'tokenVersion', 'lastResetBy',
+            'adminVisibleToken', 'adminTokenExpiresAt', 'updatedAt'
           ]))
         );
 

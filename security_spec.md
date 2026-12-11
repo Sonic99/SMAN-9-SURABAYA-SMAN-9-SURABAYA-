@@ -7,6 +7,7 @@
 4. **PII Isolation**: `users/{uid}` (contains `email`, `homeAddress`, `homeLat`, `homeLng`), `attendance/{recordId}` (contains selfie photo & GPS coordinates), and `unlockRequests/{requestId}` are strictly restricted on `get` and `list` to `owner` or `isAdmin()`. No blanket `isSignedIn()` reads or list queries.
 5. **Unlock Requests Terminal Locking**: `unlockRequests/{requestId}` can only be created with `status == 'pending'`. Once `status` is `'approved'` or `'rejected'`, non-admins cannot modify it.
 6. **Token Requests Safeguards**: `tokenRequests/{requestId}` requires unguessable `treq_<32hex>` IDs, blocks disabled users via `/loginIndex`, forces initial `status == 'pending'` and `issuedToken == ''`, forbids public `list`, and allows only Admins to issue tokens before automatic login & claim cleanup.
+7. **Admin Temporary Token Keep (3 Minutes) & WhatsApp Contact Isolation**: `employees/{empId}` restricts reads to `isAdmin()` or the authenticated owning employee, validates `phone` (<= 30 chars) and `adminVisibleToken` (<= 40 chars) + `adminTokenExpiresAt` numeric bounds, and automatically scrubs `adminVisibleToken` from Firestore after the 3-minute window expires.
 
 ## 2. Dirty Dozen Attack Payloads (Expected: PERMISSION_DENIED)
 1. **Unauthenticated Write**: Creating `attendance/att_1` without `request.auth`.

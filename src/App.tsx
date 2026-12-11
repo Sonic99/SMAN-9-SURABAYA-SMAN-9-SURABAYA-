@@ -66,6 +66,7 @@ import {
   reverseGeocode,
   sha256Hex,
   SMAN9_SURABAYA,
+  TOKEN_KEEP_DURATION_MS,
   WFH_RADIUS_METERS,
 } from './lib/geoAndSchedule';
 import {
@@ -533,6 +534,38 @@ export default function App() {
       unsubTokenReqs();
     };
   }, [hasVerifiedSession, authUser]);
+
+  // Auto-scrub expired 3-minute Admin visible tokens from Firestore
+  const cleaningTokenIdsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (!hasVerifiedSession || !isAdmin || employees.length === 0) return;
+
+    const cleanupExpired = () => {
+      const now = Date.now();
+      for (const emp of employees) {
+        const hasVisible = Boolean(emp.adminVisibleToken && emp.adminVisibleToken.trim().length > 0);
+        const expiresAt = typeof emp.adminTokenExpiresAt === 'number' ? emp.adminTokenExpiresAt : 0;
+        if (hasVisible && expiresAt > 0 && now >= expiresAt && !cleaningTokenIdsRef.current.has(emp.id)) {
+          cleaningTokenIdsRef.current.add(emp.id);
+          void updateDoc(doc(db, 'employees', emp.id), {
+            adminVisibleToken: '',
+            adminTokenExpiresAt: 0,
+            updatedAt: serverTimestamp(),
+          })
+            .catch(() => {
+              // Non-blocking cleanup
+            })
+            .finally(() => {
+              cleaningTokenIdsRef.current.delete(emp.id);
+            });
+        }
+      }
+    };
+
+    cleanupExpired();
+    const timer = setInterval(cleanupExpired, 10000);
+    return () => clearInterval(timer);
+  }, [hasVerifiedSession, isAdmin, employees]);
 
   // Auto-sync matching employee master record onto user profile if NIP is empty
   useEffect(() => {
@@ -1194,6 +1227,7 @@ export default function App() {
       jabatan: clampStr(emp.jabatan || 'Guru / Staf', 80),
       golongan: clampStr(emp.golongan || '-', 40),
       email: clampStr(emp.email || '', 160),
+      phone: clampStr(emp.phone || '', 30),
       workcode: clampStr(emp.workcode || DEFAULT_WORKCODE, 80),
       homeAddress: clampStr(emp.homeAddress || '', 260),
       homeLat: safeLat,
@@ -1227,6 +1261,7 @@ export default function App() {
           jabatan: sanitized.jabatan,
           golongan: sanitized.golongan,
           email: sanitized.email,
+          phone: sanitized.phone,
           workcode: sanitized.workcode,
           homeAddress: sanitized.homeAddress,
           homeLat: sanitized.homeLat,
@@ -1402,6 +1437,7 @@ export default function App() {
         ? Math.max(-180, Math.min(180, emp.homeLng))
         : 0;
 
+      const expiresAt = Date.now() + TOKEN_KEEP_DURATION_MS;
       await updateDoc(doc(db, 'employees', emp.id), {
         email: authAlias,
         authUid: uid,
@@ -1412,6 +1448,8 @@ export default function App() {
         disabledReason: '',
         tokenVersion: nextVersion,
         lastResetBy: clampStr(authUser.email || 'admin', 160),
+        adminVisibleToken: cleanToken,
+        adminTokenExpiresAt: expiresAt,
         updatedAt: serverTimestamp(),
       });
 
@@ -1640,6 +1678,8 @@ export default function App() {
             loginEnabled: false,
             disabledReason: cleanReason,
             lastResetBy: clampStr(authUser.email || 'admin', 160),
+            adminVisibleToken: '',
+            adminTokenExpiresAt: 0,
             updatedAt: serverTimestamp(),
           });
         }
@@ -1797,6 +1837,7 @@ export default function App() {
       };
       await setDoc(doc(db, 'users', newUid), profilePayload);
 
+      const adminTokenExpiresAt = Date.now() + TOKEN_KEEP_DURATION_MS;
       if (emp) {
         const nipChanged = cleanNewId !== emp.nip;
         if (nipChanged && emp.isSecured) {
@@ -1816,6 +1857,8 @@ export default function App() {
           disabledReason: '',
           tokenVersion: nextVersion,
           lastResetBy: clampStr(authUser.email || 'admin', 160),
+          adminVisibleToken: cleanToken,
+          adminTokenExpiresAt,
           ...(nipChanged && emp.isSecured ? { isSecured: true } : {}),
           updatedAt: serverTimestamp(),
         });
@@ -1827,6 +1870,7 @@ export default function App() {
           jabatan: safeUnit,
           golongan: '-',
           email: authAlias,
+          phone: '',
           workcode: safeWorkcode,
           homeAddress: safeAddr,
           homeLat: safeLat,
@@ -1841,6 +1885,8 @@ export default function App() {
           disabledReason: '',
           tokenVersion: nextVersion,
           lastResetBy: clampStr(authUser.email || 'admin', 160),
+          adminVisibleToken: cleanToken,
+          adminTokenExpiresAt,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
@@ -2003,6 +2049,40 @@ export default function App() {
     }
   };
 
+  const handleUpdateEmployeePhone = async (
+    empId: string,
+    phone: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (!authUser || !isAdmin || !empId) {
+      return { ok: false, error: 'Hanya Admin yang dapat memperbarui nomor WhatsApp.' };
+    }
+    try {
+      await updateDoc(doc(db, 'employees', empId), {
+        phone: clampStr(phone.trim(), 30),
+        updatedAt: serverTimestamp(),
+      });
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal menyimpan nomor WhatsApp.',
+      };
+    }
+  };
+
+  const handleClearAdminVisibleToken = async (empId: string): Promise<void> => {
+    if (!authUser || !isAdmin || !empId) return;
+    try {
+      await updateDoc(doc(db, 'employees', empId), {
+        adminVisibleToken: '',
+        adminTokenExpiresAt: 0,
+        updatedAt: serverTimestamp(),
+      });
+    } catch {
+      // Non-blocking cleanup
+    }
+  };
+
   // School Kop & Workcode Config Handler
   const handleSaveSchoolConfig = async (cfg: Omit<SchoolConfig, 'updatedAt'>) => {
     if (!authUser || !isAdmin) return;
@@ -2085,6 +2165,7 @@ export default function App() {
               jabatan: clampStr(emp.jabatan || '', 80),
               golongan: clampStr(emp.golongan || '-', 40),
               email: clampStr(emp.email || '', 160),
+              phone: clampStr(emp.phone || '', 30),
               workcode: clampStr(emp.workcode || DEFAULT_WORKCODE, 80),
               homeAddress: clampStr(emp.homeAddress || '', 260),
               homeLat: Number(emp.homeLat) || 0,
@@ -2871,6 +2952,8 @@ export default function App() {
             tokenRequests={tokenRequests}
             isAdmin={isAdmin}
             defaultWorkcode={schoolConfig.workcode || DEFAULT_WORKCODE}
+            schoolName={schoolConfig.schoolName || SMAN9_SURABAYA.name}
+            publicWebUrl={publicWebUrl}
             onAddOrUpdateEmployee={handleAddOrUpdateEmployee}
             onBatchUploadEmployees={handleBatchUploadEmployees}
             onToggleSecureEmployee={handleToggleSecureEmployee}
@@ -2884,6 +2967,8 @@ export default function App() {
             onFulfillTokenRequest={handleFulfillTokenRequest}
             onRejectTokenRequest={handleRejectTokenRequest}
             onDeleteTokenRequest={handleDeleteTokenRequest}
+            onUpdateEmployeePhone={handleUpdateEmployeePhone}
+            onClearAdminVisibleToken={handleClearAdminVisibleToken}
           />
         )}
 

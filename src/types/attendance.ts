@@ -43,6 +43,9 @@ export interface EmployeeRecord {
   disabledReason?: string;
   tokenVersion?: number;
   lastResetBy?: string;
+  phone?: string;
+  adminVisibleToken?: string;
+  adminTokenExpiresAt?: number;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
